@@ -1,10 +1,9 @@
-// ShiftEncryption v4.0 — prototype de recherche
+// ShiftEncryption v5.0 — prototype de recherche
 //
 //	COUCHE 1 : RLWE sur R_q = Z_q[X]/(X^N+1), N=1024, Q~2^54
-//	COUCHE 2 : squelette ARX Threefish-1024 (80 rounds, rotations/permutation
-//	           vérifiées depuis la spec Skein v1.3), feed-forward MMO,
-//	           blanchiment final via fonction non-linéaire "lg" (touche Shift)
-//	COUCHE 3 : XOR 128 o/pas, AVX2 4×VPXOR(256b), goroutines seekables
+//	COUCHE 2 : AES-256-CTR seekable (keystream parallèle par chunk,
+//	           clé dérivée du seed RLWE via HMAC-SHA256)
+//	COUCHE 3 : XOR intégré dans AES-CTR XorKeyStream (AES-NI natif)
 //	COUCHE 4 : MAC HMAC-SHA256 sur mode+len+C0+C1+stream (authentification totale)
 //
 // Historique :
@@ -12,16 +11,10 @@
 //	v3.0 : réécriture initiale (clé publique 16→7 Ko, privée 8→1 Ko, 8→16 lanes)
 //	v3.1 : AEAD MAC, output hex/base64, burn 32 rounds, fixes NTT
 //	v3.2 : double round par pas, burn 48 rounds, MAC élargi à tout le CipherData
-//	v4.0 : couche 2 entièrement reconstruite sur le squelette Threefish-1024
-//	       (Ferguson/Lucks/Schneier et al., finaliste NIST SHA-3) — rotations
-//	       et permutation vérifiées depuis l'implémentation de référence,
-//	       80 rounds (marge de sécurité identique à Threefish), sous-clés
-//	       dérivées du seed via HKDF, feed-forward Matyas-Meyer-Oseas (comme
-//	       Skein transforme Threefish en fonction à sens unique), mode
-//	       compteur par bloc (plus d'état continu entre blocs). La fonction
-//	       "lg" originale de Shift est conservée en blanchiment final.
-//	       Débit : ~40x plus lent qu'en v3.2 (80 rounds vs 2) — contrepartie
-//	       assumée pour un squelette de diffusion analysé publiquement.
+//	v4.0 : couche 2 reconstruite sur le squelette Threefish-1024 (ARX, 80 rounds)
+//	v5.0 : couche 2+3 remplacées par AES-256-CTR seekable (keystream parallèle
+//	       par chunk, IV = [chunk_index(BE,8o) || 0×8], XOR via XorKeyStream
+//	       AES-NI). Suppression de l'assembleur AVX2 et des tables ARX.
 //
 // Commandes :
 //
@@ -32,6 +25,8 @@
 package main
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	crand "crypto/rand"
 	"crypto/sha256"
@@ -50,7 +45,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 )
 
 // ============================================================================
@@ -62,7 +56,7 @@ const (
 	P         uint64 = 256     // modulus de compression (messages ∈ [0,P))
 	Sigma            = 3.2     // écart-type Gaussien
 	SeedSize         = 32      // taille graine en octets
-	Lanes            = 16      // voies parallèles × 8 octets = 128 o/pas
+	Lanes            = 16      // taille de weylGamma
 	ChunkSize        = 1 << 17 // 128 KiB par goroutine
 	MacSize          = 32      // HMAC-SHA256 = 32 octets
 )
@@ -280,6 +274,15 @@ func randUint64() uint64 {
 		panic("crand.Read: " + err.Error())
 	}
 	return binary.LittleEndian.Uint64(b[:])
+}
+
+func splitmix64(z uint64) uint64 {
+	z ^= z >> 30
+	z *= 0xBF58476D1CE4E5B9
+	z ^= z >> 27
+	z *= 0x94D049BB133111EB
+	z ^= z >> 31
+	return z
 }
 
 // sampleUniformPolyFromSeed : expansion déterministe seed → polynôme uniforme dans [0,Q).
@@ -573,286 +576,39 @@ func HomomorphicAdd(a, b CipherData) (CipherData, error) {
 }
 
 // ============================================================================
-// COUCHE 2 — FLUX HYPERCHAOTIQUE 16 LANES + Ring-LWR
+// COUCHE 2+3 — AES-256-CTR SEEKABLE (remplace ARX Threefish + AVX2 XOR)
 // ============================================================================
 
-type LWRState [Lanes]uint64
-
-func newLWRState(seed *[SeedSize]byte) LWRState {
-	s := sampleUniformPolyFromSeed(seed[:])
-	nttForward(s)
-	t := make([]uint64, N)
-	for i := range t {
-		t[i] = mulMod(lwrA[i], s[i])
-	}
-	nttInverse(t)
-	var st LWRState
-	for i := 0; i < Lanes; i++ {
-		st[i] = splitmix64(t[i]<<9 ^ t[(i+N/2)%N])
-	}
-	return st
-}
-
-func splitmix64(z uint64) uint64 {
-	z ^= z >> 30
-	z *= 0xBF58476D1CE4E5B9
-	z ^= z >> 27
-	z *= 0x94D049BB133111EB
-	z ^= z >> 31
-	return z
-}
-
-// v4.0 : squelette de diffusion emprunté à Threefish-1024 (Ferguson, Lucks,
-// Schneier, Whiting, Bellare, Kohno, Callas, Walker — cœur de Skein,
-// finaliste NIST SHA-3, spec v1.3). Threefish-1024 opère sur exactement
-// 16 mots de 64 bits — identique à notre structure Lanes=16 — avec un
-// planning de rotations et une permutation analysés publiquement pendant
-// la compétition SHA-3 (meilleure attaque publique : ~57/72 rounds sur
-// Threefish-512, soit un facteur de marge ~1.3 à pleine échelle — nous
-// reprenons le nombre de rounds complet, 80, pour la même marge).
-//
-// Ce qu'on emprunte à Threefish-1024 (constantes vérifiées depuis
-// l'implémentation de référence, domaine public / ISC license) :
-//   - la table de rotations 8×8 (motif qui se répète tous les 8 rounds)
-//   - la permutation fixe des 16 mots appliquée après chaque round
-//   - l'injection de sous-clé tous les 4 rounds
-//   - le nombre total de rounds (80)
-//
-// Ce qui reste original à Shift :
-//   - la dérivation des sous-clés depuis le seed RLWE (pas une vraie
-//     key schedule Threefish — on n'a pas besoin de la réversibilité
-//     d'un chiffrement par bloc, juste d'une permutation à sens unique)
-//   - le feed-forward Matyas-Meyer-Oseas final (out = E(state) XOR state),
-//     exactement la technique que Skein utilise pour transformer
-//     Threefish — un chiffrement par bloc — en fonction à sens unique
-//     adaptée à un usage de flux/PRF plutôt que de chiffrement par bloc
-//   - la fonction non-linéaire "lg" (multiplication haute) appliquée en
-//     blanchiment final — la vraie touche perso Shift, en plus du
-//     squelette ARX emprunté, pas à la place
-
-const (
-	tfRounds      = 80 // = Threefish-1024 (marge de sécurité identique)
-	tfSubkeyEvery = 4
-	tfNumSubkeys  = tfRounds/tfSubkeyEvery + 1 // 21
-)
-
-// tfRot : table de rotations 8×8, motif se répétant tous les 8 rounds.
-// Valeurs copiées telles quelles depuis l'implémentation de référence
-// Threefish-1024 (schultz-is/go-threefish, elle-même dérivée de la
-// spec Skein v1.3 officielle).
-var tfRot = [8][8]uint64{
-	{24, 13, 8, 47, 8, 17, 22, 37},
-	{38, 19, 10, 55, 49, 18, 23, 52},
-	{33, 4, 51, 13, 34, 41, 59, 17},
-	{5, 20, 48, 41, 47, 28, 16, 25},
-	{41, 9, 37, 31, 12, 47, 44, 30},
-	{16, 34, 56, 51, 4, 53, 42, 41},
-	{31, 44, 47, 46, 19, 42, 44, 25},
-	{9, 48, 35, 52, 23, 31, 37, 20},
-}
-
-// tfPerm : permutation fixe des 16 mots, appliquée après chaque round.
-// new[i] = old[tfPerm[i]]. Copiée telle quelle depuis la même référence.
-var tfPerm = [Lanes]int{0, 9, 2, 13, 6, 11, 4, 15, 10, 7, 12, 3, 14, 5, 8, 1}
-
-// lg : fonction non-linéaire multiplicative — la touche perso Shift,
-// conservée comme blanchiment final (pas dans le squelette ARX lui-même).
-func lg(x uint64) uint64 { hi, _ := bits.Mul64(x, ^x); return hi << 2 }
-
-// hkdfExpand : expansion HMAC-SHA256 en mode compteur (HKDF-Expand simplifié,
-// seed déjà haute-entropie donc pas de phase Extract nécessaire).
-func hkdfExpand(seed *[SeedSize]byte, label string, nBytes int) []byte {
-	out := make([]byte, 0, nBytes+sha256.Size)
-	var counter byte = 1
-	var prev []byte
-	for len(out) < nBytes {
-		mac := hmac.New(sha256.New, seed[:])
-		mac.Write(prev)
-		mac.Write([]byte(label))
-		mac.Write([]byte{counter})
-		prev = mac.Sum(nil)
-		out = append(out, prev...)
-		counter++
-	}
-	return out[:nBytes]
-}
-
-// c240 : constante "nothing-up-my-sleeve" du key schedule Threefish
-// (= XOR de tous les mots de clé, valeur fixe publiée dans la spec Skein v1.3).
-const c240 = 0x1BD11BDAA9FC1A22
-
-// threefishKeySchedule v4.1 : reproduit fidèlement la formule de key schedule
-// de Threefish (spec Skein v1.3, §3.3) au lieu d'un simple HKDF plat.
-//   - la "clé" (16 mots / 1024 bits) est dérivée du seed RLWE via HKDF
-//     (on n'a pas de clé brute de 1024 bits à donner en entrée — c'est
-//     l'adaptation nécessaire, le reste suit la formule d'origine)
-//   - le "tweak" encode le contexte (index de chunk) — équivalent au
-//     mécanisme UBI de Skein qui personnalise le chiffrement par position
-//   - chaque sous-clé mélange clé+tweak+numéro de round, cassant toute
-//     symétrie entre les 21 sous-clés (contre les attaques par glissement)
-func threefishKeySchedule(seed *[SeedSize]byte, chunkIndex uint64) [tfNumSubkeys][Lanes]uint64 {
-	keyBytes := hkdfExpand(seed, "ShiftTF-v4.1-key", Lanes*8)
-	var k [Lanes + 1]uint64
-	k[Lanes] = c240
-	for i := 0; i < Lanes; i++ {
-		k[i] = binary.LittleEndian.Uint64(keyBytes[i*8:])
-		k[Lanes] ^= k[i]
-	}
-
-	var t [3]uint64
-	t[0] = chunkIndex
-	t[1] = chunkIndex ^ 0x5348494654563430 // "SHIFTV40" — constante de contexte
-	t[2] = t[0] ^ t[1]
-
-	var ks [tfNumSubkeys][Lanes]uint64
-	for s := 0; s < tfNumSubkeys; s++ {
-		for i := 0; i < Lanes; i++ {
-			ks[s][i] = k[(s+i)%(Lanes+1)]
-			switch i {
-			case Lanes - 3:
-				ks[s][i] += t[s%3]
-			case Lanes - 2:
-				ks[s][i] += t[(s+1)%3]
-			case Lanes - 1:
-				ks[s][i] += uint64(s)
-			}
-		}
-	}
-	return ks
-}
-
-type chaoticStream struct {
-	base     [Lanes]uint64 // état fixe par chunk (seed + LWR + index de chunk)
-	subkeys  [tfNumSubkeys][Lanes]uint64
-	blockCtr uint64 // compteur de bloc — chaque step() est indépendant (mode compteur)
-}
-
-func newChaoticStream(lwrBase LWRState, seed *[SeedSize]byte, chunkIndex uint64) chaoticStream {
-	s0 := binary.LittleEndian.Uint64(seed[0:8])
-	s1 := binary.LittleEndian.Uint64(seed[8:16])
-	s2 := binary.LittleEndian.Uint64(seed[16:24])
-	s3 := binary.LittleEndian.Uint64(seed[24:32])
-	var cs chaoticStream
-	for i := 0; i < Lanes; i++ {
-		h := splitmix64(s0 + weylGamma[i])
-		h = splitmix64(h ^ s1 ^ bits.RotateLeft64(chunkIndex, 13+i))
-		h = splitmix64(h + s2 + uint64(i)*0x9E3779B97F4A7C15)
-		cs.base[i] = (h | 1) ^ lwrBase[i]
-	}
-	_ = s3
-
-	cs.subkeys = threefishKeySchedule(seed, chunkIndex)
-	return cs
-}
-
-
-// step : génère 128 octets de keystream. Chaque appel est indépendant
-// (mode compteur, comme AES-CTR/ChaCha) — pas d'état continu entre blocs,
-// ce qui évite toute corrélation accumulée entre blocs successifs.
-//
-//	1. état de travail = base XOR compteur de bloc
-//	2. 80 rounds Threefish-1024 (MIX + permutation, sous-clé tous les 4 rounds)
-//	3. feed-forward Matyas-Meyer-Oseas : état final XOR état initial
-//	4. blanchiment final via lg() + splitmix64 (touche perso Shift)
-func (cs *chaoticStream) step(out *[128]byte) {
-	var w [Lanes]uint64
-	copy(w[:], cs.base[:])
-	w[Lanes-1] ^= cs.blockCtr
-	orig := w
-
-	subkeyIdx := 0
-	for round := 0; round < tfRounds; round++ {
-		if round%tfSubkeyEvery == 0 {
-			sk := cs.subkeys[subkeyIdx]
-			for i := 0; i < Lanes; i++ {
-				w[i] += sk[i]
-			}
-			subkeyIdx++
-		}
-		rot := tfRot[round%8]
-		for pair := 0; pair < Lanes/2; pair++ {
-			a, b := 2*pair, 2*pair+1
-			w[a] += w[b]
-			w[b] = bits.RotateLeft64(w[b], int(rot[pair])) ^ w[a]
-		}
-		var p [Lanes]uint64
-		for i := 0; i < Lanes; i++ {
-			p[i] = w[tfPerm[i]]
-		}
-		w = p
-	}
-	// sous-clé finale (21e, après le dernier round — comme Threefish)
-	sk := cs.subkeys[tfNumSubkeys-1]
-	for i := 0; i < Lanes; i++ {
-		w[i] += sk[i]
-	}
-
-	ou := (*[Lanes]uint64)(unsafe.Pointer(out))
-	for i := 0; i < Lanes; i++ {
-		mmo := w[i] ^ orig[i] // feed-forward Matyas-Meyer-Oseas
-		ou[i] = splitmix64(mmo) ^ lg(mmo)
-	}
-	cs.blockCtr++
-}
-
-// ============================================================================
-// COUCHE 3 — XOR 128 OCTETS / PAS
-// ============================================================================
-
-func xorBlock128Go(dst, ks unsafe.Pointer) {
-	d := (*[16]uint64)(dst)
-	k := (*[16]uint64)(ks)
-	d[0] ^= k[0]
-	d[1] ^= k[1]
-	d[2] ^= k[2]
-	d[3] ^= k[3]
-	d[4] ^= k[4]
-	d[5] ^= k[5]
-	d[6] ^= k[6]
-	d[7] ^= k[7]
-	d[8] ^= k[8]
-	d[9] ^= k[9]
-	d[10] ^= k[10]
-	d[11] ^= k[11]
-	d[12] ^= k[12]
-	d[13] ^= k[13]
-	d[14] ^= k[14]
-	d[15] ^= k[15]
-}
-
-var xorBlock128Fn = xorBlock128Go
-
-func xorKeystream(buf []byte, seed *[SeedSize]byte, lwrBase LWRState, firstChunk uint64) {
-	var ks [128]byte
+// xorKeystreamAES XOR buf avec un keystream AES-256-CTR seekable.
+// IV du chunk c : [c (big-endian, 8 o) || 0x00×8] — indépendant par chunk.
+func xorKeystreamAES(buf []byte, block cipher.Block, firstChunk uint64) {
+	var iv [aes.BlockSize]byte
 	off, chunk := 0, firstChunk
 	for off < len(buf) {
 		end := off + ChunkSize
 		if end > len(buf) {
 			end = len(buf)
 		}
-		cs := newChaoticStream(lwrBase, seed, chunk)
-		p := buf[off:end]
-		for len(p) >= 128 {
-			cs.step(&ks)
-			xorBlock128Fn(unsafe.Pointer(&p[0]), unsafe.Pointer(&ks[0]))
-			p = p[128:]
-		}
-		if len(p) > 0 {
-			cs.step(&ks)
-			for i := range p {
-				p[i] ^= ks[i]
-			}
-		}
+		binary.BigEndian.PutUint64(iv[:8], chunk)
+		// iv[8:16] reste à 0 (initialisé à zéro, jamais modifié)
+		cipher.NewCTR(block, iv[:]).XORKeyStream(buf[off:end], buf[off:end])
 		off = end
 		chunk++
 	}
 }
 
-func xorKeystreamParallel(buf []byte, seed *[SeedSize]byte, lwrBase LWRState) {
+// xorKeystreamAESParallel : version parallèle seekable par chunk.
+// cipher.Block (aesCipher) est sans état mutable — partagé en lecture seule.
+func xorKeystreamAESParallel(buf []byte, seed *[SeedSize]byte) {
+	aesKey := deriveKey(seed, "ShiftAES-v5-key")
+	block, err := aes.NewCipher(aesKey[:])
+	if err != nil {
+		panic("aes.NewCipher: " + err.Error())
+	}
 	nChunks := (len(buf) + ChunkSize - 1) / ChunkSize
 	workers := runtime.NumCPU()
 	if nChunks < 2 || workers < 2 {
-		xorKeystream(buf, seed, lwrBase, 0)
+		xorKeystreamAES(buf, block, 0)
 		return
 	}
 	if workers > nChunks {
@@ -874,7 +630,7 @@ func xorKeystreamParallel(buf []byte, seed *[SeedSize]byte, lwrBase LWRState) {
 				if end > len(buf) {
 					end = len(buf)
 				}
-				xorKeystream(buf[start:end], seed, lwrBase, c)
+				xorKeystreamAES(buf[start:end], block, c)
 			}
 		}()
 	}
@@ -962,10 +718,9 @@ func decapsuleSeed(c0, c1 []uint64, priv PrivateKey) *[SeedSize]byte {
 func EncryptStream(data []byte, pub PublicKey) CipherData {
 	seed := newSeed()
 	c0, c1 := encapsuleSeed(seed, pub)
-	lwrBase := newLWRState(seed)
 	stream := make([]byte, len(data))
 	copy(stream, data)
-	xorKeystreamParallel(stream, seed, lwrBase)
+	xorKeystreamAESParallel(stream, seed)
 	mac := computeMAC(seed, ModeHybrid, len(data), c0, c1, stream)
 	return CipherData{Mode: ModeHybrid, C0: c0, C1: c1, Stream: stream, Mac: mac, Len: len(data)}
 }
@@ -982,10 +737,9 @@ func DecryptStream(ct CipherData, priv PrivateKey) ([]byte, error) {
 			return nil, errors.New("MAC invalide : ciphertext corrompu ou altéré")
 		}
 	}
-	lwrBase := newLWRState(seed)
 	plain := make([]byte, len(ct.Stream))
 	copy(plain, ct.Stream)
-	xorKeystreamParallel(plain, seed, lwrBase)
+	xorKeystreamAESParallel(plain, seed)
 	return plain, nil
 }
 
@@ -1359,24 +1113,25 @@ func cmdBench(args []string) {
 		fatal("%v", err)
 	}
 
-	fmt.Printf("Benchmark ShiftEncryption v4.0 — %d MiB × %d iter — %d cœurs\n\n", *sizeMB, *iters, runtime.NumCPU())
+	fmt.Printf("Benchmark ShiftEncryption v5.0 — %d MiB × %d iter — %d cœurs\n\n", *sizeMB, *iters, runtime.NumCPU())
 
 	pub, priv := GenerateKeyPair()
 
-	// Flux seul
+	// Flux AES seul
 	{
 		seed := newSeed()
-		lwr := newLWRState(seed)
+		aesKey := deriveKey(seed, "ShiftAES-v5-key")
+		block, _ := aes.NewCipher(aesKey[:])
 		tmp := make([]byte, size)
 		total := time.Duration(0)
 		for i := 0; i < *iters; i++ {
 			copy(tmp, buf)
 			t0 := time.Now()
-			xorKeystreamParallel(tmp, seed, lwr)
+			xorKeystreamAES(tmp, block, 0)
 			total += time.Since(t0)
 		}
 		avg := total / time.Duration(*iters)
-		fmt.Printf("  Flux chaotique seul  : %7.1f Mo/s  (%v avg)\n",
+		fmt.Printf("  Flux AES-256-CTR seul: %7.1f Mo/s  (%v avg)\n",
 			float64(size)/avg.Seconds()/1e6, avg.Round(time.Millisecond))
 	}
 
@@ -1426,7 +1181,7 @@ func cmdBench(args []string) {
 // ============================================================================
 
 func usage() {
-	fmt.Printf(`ShiftEncryption v4.0 — RLWE N=%d Q~2^54 + 16 lanes (double round) + Ring-LWR + HMAC-SHA256
+	fmt.Printf(`ShiftEncryption v5.0 — RLWE N=%d Q~2^54 + AES-256-CTR + HMAC-SHA256
 
 Commandes :
   keygen   [-key prefix]                         Génère une paire de clés
