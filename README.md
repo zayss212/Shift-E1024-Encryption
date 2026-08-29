@@ -1,12 +1,11 @@
 # ShiftEncryption
 
-Prototype de recherche en cryptographie hybride : chiffrement à clé publique post-quantique (Ring-LWE) combiné à un flux chaotique multi-lanes et une authentification HMAC-SHA256.
+Prototype de recherche en cryptographie hybride post-quantique.  
+Chiffrement asymétrique (Ring-LWE + ML-KEM-1024 optionnel) ou symétrique (passphrase unique), authentifié par HMAC-SHA256, streamé en AES-256-CTR parallèle.
 
 > [!WARNING]
-> **Ceci est un schéma cryptographique expérimental, non audité et sans preuve de sécurité formelle.**
-> La couche de flux chaotique est heuristique (pas de réduction prouvée type IND-CCA). Ce projet est publié à des fins de recherche, d'apprentissage et de relecture par la communauté — **pas comme solution de production pour protéger des données sensibles, commerciales, ou appartenant à des tiers.** Voir [Sécurité](#sécurité--lire-avant-utilisation) pour le détail complet.
->
-> Si vous cherchez une solution de chiffrement éprouvée pour de la production : utilisez **AES-256-GCM** ou **ChaCha20-Poly1305** (bibliothèques standard de votre langage), pas ce projet.
+> **Schéma expérimental, non audité, sans preuve de sécurité formelle.**  
+> La couche RLWE est solide ; le combineur dual XOR n'a pas été validé en dehors de ce prototype. Pas adapté à la protection de données commerciales ou de tiers. Pour de la production : **AES-256-GCM** ou **ChaCha20-Poly1305** (bibliothèques standard).
 
 ---
 
@@ -14,115 +13,170 @@ Prototype de recherche en cryptographie hybride : chiffrement à clé publique p
 
 - [Aperçu](#aperçu)
 - [Architecture](#architecture)
+- [Modes de chiffrement](#modes-de-chiffrement)
 - [Installation](#installation)
 - [Utilisation](#utilisation)
 - [Format des fichiers](#format-des-fichiers)
-- [Sécurité — lire avant utilisation](#sécurité--lire-avant-utilisation)
+- [Tests](#tests)
 - [Performance](#performance)
+- [Sécurité](#sécurité)
 - [Historique des versions](#historique-des-versions)
-- [Contribuer](#contribuer)
 - [Licence](#licence)
 
 ---
 
 ## Aperçu
 
-ShiftEncryption combine quatre couches :
+ShiftEncryption offre trois modes opératoires selon le besoin :
 
-| Couche | Rôle | Fondement |
+| Mode | Cas d'usage | Clé |
 |---|---|---|
-| **1. Ring-LWE** | Échange de clé à clé publique | Problème du réseau euclidien (Ring Learning With Errors), post-quantique, réduction prouvée |
-| **2. Flux chaotique** | Génération du keystream (16 lanes couplées, double round de diffusion) | Heuristique — **non prouvé** |
-| **3. XOR parallélisé** | Chiffrement du flux (goroutines seekables, AVX2) | Standard (XOR sur flux pseudo-aléatoire) |
-| **4. HMAC-SHA256** | Authentification (Encrypt-then-MAC) | Standard, prouvé (PRF sous hypothèse standard) |
+| **Hybrid** (défaut) | Chiffrement asymétrique standard | Paire `*.pub` / `*.key` |
+| **HybridDual** | Hybridation ShiftRLWE + ML-KEM-1024 | Paire `*.dpub` / `*.dkey` |
+| **Symmetric** | Passphrase partagée, pas de keypair | `--pass "..."` |
 
-L'idée : obtenir un chiffrement post-quantique performant en combinant une primitive éprouvée (RLWE) avec une couche de diffusion rapide custom, sans sacrifier l'intégrité (MAC couvrant l'intégralité du ciphertext).
+Les quatre couches communes à tous les modes :
+
+| Couche | Technique |
+|---|---|
+| **KEM** | Ring-LWE N=1024 Q≈2⁵⁴, FO⊥ IND-CCA2, CBD η=2, SHAKE-256 |
+| **Flux chiffré** | AES-256-CTR seekable, parallélisé par chunks de 128 KiB |
+| **Authentification** | HMAC-SHA256 Encrypt-then-MAC (couvre mode+len+ciphertext) |
+| **Dérivation** | HKDF (master_seed), Argon2id (passphrase → clé) |
+
+---
 
 ## Architecture
 
+### Mode Hybrid
+
 ```
-                    ┌─────────────────────┐
-   Clé publique ───▶│   Encapsulation RLWE │───▶  C0, C1  (seed chiffré)
-                    └─────────────────────┘
-                              │
-                              ▼
-                    ┌─────────────────────┐
-        seed ──────▶│  Ring-LWR (état init) │
-                    └─────────────────────┘
-                              │
-                              ▼
-                    ┌─────────────────────┐
-                    │  Flux chaotique      │
-                    │  16 lanes, 2 rounds   │───▶ keystream
-                    │  burn-in 48 rounds    │
-                    └─────────────────────┘
-                              │
-                              ▼
-                    ┌─────────────────────┐
-   plaintext ──────▶│   XOR (parallélisé)   │───▶ ciphertext (Stream)
-                    └─────────────────────┘
-                              │
-                              ▼
-                    ┌─────────────────────┐
-mode+len+C0+C1+     │   HMAC-SHA256         │───▶ MAC (32 octets)
-   Stream ─────────▶│  (clé dérivée du seed)│
-                    └─────────────────────┘
+Clé publique ──▶ RLWE encapsulation (FO⊥) ──▶ C0, C1
+                          │
+                     seed (32 o)
+                          │
+             ┌────────────▼────────────┐
+             │ HKDF → AES-256-CTR key  │──▶ keystream (goroutines)
+             └─────────────────────────┘
+                          │
+plaintext ────────────────▶ XOR ──▶ Stream
+                                        │
+mode+len+C0+C1+Stream ──▶ HMAC-SHA256 ──▶ MAC
 ```
 
-- **N = 1024**, **Q ≈ 2^54** — paramètres du réseau Ring-LWE
-- Clé publique : **~7 Ko** (seed pour la matrice A + coefficients compactés à 55 bits)
-- Clé privée : **~1 Ko** (coefficients gaussiens ∈ [-32, 32], stockés en `int8`)
-- Débit : chiffrement/déchiffrement parallélisés sur tous les cœurs disponibles
+### Mode HybridDual
 
-### Un avantage structurel : deux clés, pas une seule
+Deux KEM en parallèle — résiste si **l'un ou l'autre** tient :
 
-AES-256 (comme tout chiffrement symétrique) repose sur **une seule clé partagée** : la même sert à chiffrer et déchiffrer. Ça implique un problème non résolu par AES lui-même — comment transmettre cette clé à l'autre partie sans qu'elle soit interceptée ? En pratique, AES seul ne répond jamais à cette question ; il faut lui adjoindre autre chose (échange manuel, canal séparé, ou un mécanisme d'échange de clé comme ECDH).
+```
+ShiftRLWE  ──▶ seedRLWE (32 o) ─┐
+                                  ├── XOR ──▶ HKDF ──▶ master_seed
+ML-KEM-1024 ──▶ sharedMLKEM ────┘
+```
 
-ShiftEncryption, via sa couche RLWE, est nativement **asymétrique** : une clé publique (`.pub`) pour chiffrer, une clé privée (`.key`) pour déchiffrer. La clé publique peut être diffusée librement — même interceptée, elle ne permet pas de déchiffrer. C'est un vrai avantage architectural pour tout scénario où la clé de déchiffrement doit rester à un seul endroit (ex. : un backend qui doit être seul capable de lire des fichiers uploadés par des clients qui n'ont besoin que de la clé publique).
+### Mode Symmetric
 
-**Nuance importante** : la comparaison honnête n'est pas "Shift vs AES nu", mais "Shift vs KEM+AES" — en pratique, personne ne déploie AES seul pour de l'asymétrique ; on le combine toujours avec un mécanisme d'échange de clé (ECDH, RSA-OAEP, ou un KEM post-quantique comme ML-KEM/Kyber), exactement comme TLS le fait. La couche RLWE de ce projet joue ce rôle de KEM. L'avantage réel de Shift ici, c'est d'intégrer nativement un KEM **post-quantique** dans un seul binaire, sans dépendance externe — pas d'inventer un concept qu'AES n'aurait pas. Ça ne change rien non plus au point central de la section [Sécurité](#sécurité--lire-avant-utilisation) : la couche RLWE est solide, la couche chaotique reste heuristique.
+```
+passphrase + salt ──▶ Argon2id ──▶ seed ──▶ AES-256-CTR + HMAC-SHA256
+```
+Aucun keypair. Un seul secret partagé chiffre et déchiffre.
+
+---
+
+## Modes de chiffrement
+
+### Asymétrique (Hybrid) — clé publique/privée
+
+```bash
+# 1. Générer la paire de clés
+./shiftenc keygen -key alice
+
+# 2. Bob chiffre avec la clé publique d'Alice
+./shiftenc encrypt -file rapport.pdf -pub alice.pub -out rapport.shft
+
+# 3. Alice déchiffre avec sa clé privée
+./shiftenc decrypt -in rapport.shft -key alice.key -out rapport.pdf
+```
+
+> La clé publique peut être diffusée librement. La clé privée ne quitte jamais la machine d'Alice.
+
+### Dual post-quantique (HybridDual)
+
+```bash
+./shiftenc dkeygen -key alice
+./shiftenc dencrypt -file rapport.pdf -pub alice.dpub -out rapport.shft
+./shiftenc ddecrypt -in rapport.shft -key alice.dkey -out rapport.pdf
+```
+
+Sécurité : ShiftRLWE ET ML-KEM-1024 (FIPS 203) doivent être cassés simultanément.
+
+### Symétrique — passphrase unique
+
+```bash
+# Chiffrer
+./shiftenc encrypt -file rapport.pdf -pass "ma-passphrase-secrète" -out rapport.shft
+
+# Déchiffrer (même passphrase)
+./shiftenc decrypt -in rapport.shft -pass "ma-passphrase-secrète" -out rapport.pdf
+```
+
+> La passphrase peut aussi être passée via la variable d'environnement `SHIFT_PASSPHRASE`.
+
+---
 
 ## Installation
 
-Nécessite [Go 1.22+](https://go.dev/dl/).
+Nécessite [Go 1.24+](https://go.dev/dl/) (pour `crypto/mlkem` stdlib).
 
 ```bash
-git clone https://github.com/<ton-repo>/shiftencryption.git
+git clone https://github.com/<repo>/shiftencryption.git
 cd shiftencryption
-go build -o shiftenc main.go
+go build -o shiftenc .
 ```
 
-Aucune dépendance externe — uniquement la bibliothèque standard Go.
+Dépendances : `golang.org/x/crypto` (Argon2id, SHAKE-256, SHA3).
+
+---
 
 ## Utilisation
 
 ### Générer une paire de clés
 
 ```bash
-./shiftenc keygen -key mesclefs
-# → mesclefs.pub (clé publique, à partager)
-# → mesclefs.key (clé privée, à garder secrète)
+# Clé non protégée (SHFTKEY4)
+./shiftenc keygen -key alice
+
+# Clé chiffrée par passphrase (SHFTKEY5 — Argon2id + AES-256-GCM)
+./shiftenc keygen -key alice -protect -pass "passphrase-forte"
 ```
 
 ### Chiffrer
 
 ```bash
-# Texte direct
-./shiftenc encrypt -text "message secret" -pub mesclefs.pub -fmt hex
+# Depuis un fichier, sortie binaire
+./shiftenc encrypt -file document.pdf -pub alice.pub -out document.shft
 
-# Fichier, sortie en base64
-./shiftenc encrypt -file document.pdf -pub mesclefs.pub -fmt base64 -out document.b64
+# Texte direct, sortie hex
+./shiftenc encrypt -text "message" -pub alice.pub -fmt hex
 
-# Sortie brute (binaire)
-./shiftenc encrypt -file document.pdf -pub mesclefs.pub -out document.shft
+# Sortie base64
+./shiftenc encrypt -file document.pdf -pub alice.pub -fmt base64 -out document.b64
+
+# Mode symétrique (passphrase)
+./shiftenc encrypt -file document.pdf -pass "ma-passphrase" -out document.shft
 ```
-
-Options de format (`-fmt`) : `raw` (binaire, défaut), `hex`, `base64`.
 
 ### Déchiffrer
 
 ```bash
-./shiftenc decrypt -in document.shft -key mesclefs.key -out document.pdf
+# Clé non protégée
+./shiftenc decrypt -in document.shft -key alice.key -out document.pdf
+
+# Clé protégée par passphrase
+./shiftenc decrypt -in document.shft -key alice.key -passkey "passphrase-forte" -out document.pdf
+
+# Mode symétrique
+./shiftenc decrypt -in document.shft -pass "ma-passphrase" -out document.pdf
 ```
 
 Le format d'entrée (hex / base64 / binaire) est auto-détecté.
@@ -133,79 +187,147 @@ Le format d'entrée (hex / base64 / binaire) est auto-détecté.
 ./shiftenc bench -size 128 -iter 5
 ```
 
-Mesure le débit du flux chaotique et le temps chiffrement/déchiffrement complet sur des blocs de la taille indiquée (en Mo), répété `iter` fois.
+---
 
 ## Format des fichiers
 
-### Clé publique (`.pub`)
+### Clé publique — `SHFTPUB3` (7 080 octets)
 
 ```
-[8 octets: version]  [32 octets: seed matrice A]  [packed(C0), 55 bits/coeff]
+[8o: "SHFTPUB3"]  [32o: seed matrice A]  [7040o: B packed 55 bits/coeff]
 ```
 
-### Clé privée (`.key`)
+### Clé privée — `SHFTKEY4` (8 136 octets, non protégée)
 
 ```
-[8 octets: version]  [N octets: coefficients int8]
+[8o: "SHFTKEY4"]  [1024o: S int8]  [32o: SeedA]  [7040o: B packed]  [32o: Z (FO reject)]
 ```
 
-### Ciphertext (`.shft`)
+### Clé privée — `SHFTKEY5` (protégée par passphrase)
 
 ```
-"SHFTCT3"  mode(1)  C0(packed)  C1(packed)  MAC(32)  len(8)  Stream(len octets)
+[8o: "SHFTKEY5"]  [32o: sel Argon2id]  [12o: nonce AES-GCM]  [SHFTKEY4 chiffré + tag 16o]
 ```
 
-Le MAC couvre `mode || len || C0 || C1 || Stream` dans son intégralité (pas seulement le flux chiffré) — toute altération d'une des parties invalide le déchiffrement.
+Dérivation clé : `Argon2id(passphrase, sel, t=2, m=64MiB, p=4)`.
 
-## Sécurité — lire avant utilisation
+### Clé publique Dual — `SHFTDPUB1` (8 649 octets)
 
-### Ce qui est solide
+```
+[8o: "SHFTDPUB1"]  [SHFTPUB3]  [1568o: ML-KEM-1024 encapsulation key]  [1o: len marker]
+```
 
-- La couche RLWE repose sur un problème mathématique difficile, étudié depuis 15+ ans, avec des paramètres (N=1024, Q~2^54) dimensionnés pour viser ~128 bits de sécurité classique et post-quantique.
-- Le HMAC-SHA256 est une primitive standard et éprouvée.
-- La vérification du MAC est en temps constant (`hmac.Equal`).
-- Batterie de tests statistiques passée sur le keystream généré (monobit, chi², runs, autocorrélation, effet avalanche, compression) — aucun biais détecté.
+### Clé privée Dual — `SHFTDKEY1` (8 201 octets)
 
-### Ce qui ne l'est pas
+```
+[8o: "SHFTDKEY1"]  [SHFTKEY4]  [64o: ML-KEM-1024 seed "d||z"]  [1o: len marker]
+```
 
-- **La couche de flux chaotique n'a aucune preuve de sécurité formelle.** C'est une construction heuristique. L'absence de défaut détecté par des tests statistiques génériques ne prouve pas la résistance à une cryptanalyse ciblée (différentielle, linéaire, algébrique) menée par quelqu'un qui connaît la structure interne.
-- **Aucun audit externe n'a été réalisé.** Ni par des cryptographes académiques, ni par un cabinet de sécurité, ni par une compétition ouverte (type NIST).
-- **Principe de Kerckhoffs respecté** (la sécurité ne repose pas sur le secret du code), mais ça ne compense pas l'absence de preuve mathématique sur la couche chaotique elle-même.
+### Ciphertext — `SHFTCT4`
 
-### Recommandation
+**Mode Hybrid / HybridDual :**
+```
+[8o: "SHFTCT4"]  [1o: mode]  [C0 packed]  [C1 packed]
+  [32o: MAC]  [8o: len]
+  [HybridDual: 4o MLKEMCtLen + MLKEMCt]
+  [Stream: len octets]
+```
 
-- **Usage personnel, apprentissage, recherche** : approprié, en connaissance de cause.
-- **Protection de données commerciales, de tiers, ou sensibles** : utilisez AES-256-GCM ou ChaCha20-Poly1305 (implémentations standard de votre langage), pas ce projet, tant qu'il n'a pas fait l'objet d'un audit cryptographique externe sérieux et de plusieurs années d'exposition publique sans faille trouvée.
+**Mode Symmetric :**
+```
+[8o: "SHFTCT4"]  [1o: mode=3]  [32o: sel Argon2id]
+  [32o: MAC]  [8o: len]  [Stream: len octets]
+```
 
-### Signaler une faille
+Le MAC couvre `mode || len || (C0+C1 ou sel) || Stream` — toute altération invalide le déchiffrement.
 
-Si vous êtes cryptographe (ou juste curieux/curieuse) et que vous repérez une faiblesse structurelle, une ouverture d'issue ou une pull request est la bienvenue — c'est exactement le genre de retour qui fait avancer ce projet vers un statut plus fiable.
+---
+
+## Tests
+
+Suite de 15 tests unitaires couvrant toutes les couches :
+
+```bash
+go test -v ./...
+```
+
+| Test | Couvre |
+|---|---|
+| `TestNTTRoundTrip` | nttForward ∘ nttInverse = identité |
+| `TestCBDDistribution` | distribution CBD η=2 (χ², hors-plage) |
+| `TestSHAKE256Determinism` | même seed → même polynôme uniforme |
+| `TestRLWERoundTrip` | chiffrement/déchiffrement RLWE brut |
+| `TestFOTamperDetect` | ciphertext altéré → rejet IND-CCA2 (priv.Z) |
+| `TestMACTamperDetect` | stream corrompu → erreur MAC |
+| `TestEncryptDecryptStream` | round-trip mode Hybrid |
+| `TestEncryptDecryptLarge` | 256 KiB — toutes les goroutines AES-CTR |
+| `TestDualKEMRoundTrip` | ShiftRLWE + ML-KEM-1024 |
+| `TestSymEncryptDecrypt` | round-trip mode Symmetric |
+| `TestSymWrongPassphrase` | mauvaise passphrase → erreur MAC |
+| `TestPrivateKeySerialisation` | SHFTKEY4 save/load |
+| `TestPrivateKeyEncrypted` | SHFTKEY5 Argon2id+AES-GCM save/load |
+| `TestPrivateKeyEncryptedWrongPass` | mauvaise passphrase → erreur |
+| `TestCipherSerialisation` | serialize/deserialize (3 modes) |
+
+---
 
 ## Performance
 
-*(Indicatif — dépend du matériel ; lancez `./shiftenc bench` pour vos propres chiffres)*
+*(Indicatif — lancez `./shiftenc bench` pour vos propres chiffres)*
 
-| Opération | Débit approximatif |
+| Opération | Mesure indicative |
 |---|---|
-| Génération de clés | quelques ms |
-| Flux chaotique (keystream) | parallélisé sur tous les cœurs, plusieurs centaines de Mo/s selon le CPU |
-| Chiffrement/déchiffrement complet | dominé par l'encapsulation/décapsulation RLWE (une fois par opération, indépendant de la taille du fichier) |
+| Keygen simple (SHAKE-256) | ~1 ms |
+| Keygen dual (+ ML-KEM-1024) | ~96 ms |
+| Flux AES-256-CTR | ~5 200 Mo/s (12 cœurs) |
+| EncryptStream complet | ~1 400 Mo/s |
+| Argon2id (t=2, m=64MiB) | ~70 ms — intentionnellement lent (KDF) |
+
+---
+
+## Sécurité
+
+### Solide
+
+- **RLWE N=1024, Q≈2⁵⁴** — paramètres visant ~128 bits de sécurité post-quantique.
+- **FO⊥ (Fujisaki-Okamoto)** — IND-CCA2 : re-chiffrement déterministe + comparaison en temps constant + rejet implicite via `priv.Z`.
+- **CBD η=2** — bruit centré binomial, constant-time, remplace la distribution gaussienne CDT.
+- **SHAKE-256** — XOF cryptographique pour l'expansion du polynôme A (NIST standard).
+- **AES-256-CTR + HMAC-SHA256** — primitives éprouvées.
+- **ML-KEM-1024 (FIPS 203)** — standard NIST post-quantique (Go stdlib).
+- **Argon2id** — résistant aux attaques GPU/FPGA sur les passphrases.
+
+### Limitations
+
+- **Le combineur XOR dual** (`seedRLWE ⊕ sharedMLKEM → HKDF`) n'a pas fait l'objet d'une preuve formelle dans ce contexte.
+- **Aucun audit externe** n'a été réalisé.
+- La vérification MAC est en temps constant (`hmac.Equal`) mais l'ensemble du protocole n'a pas été formellement vérifié.
+
+### Recommandation
+
+| Usage | Recommandation |
+|---|---|
+| Apprentissage, recherche, projets personnels | Approprié |
+| Données commerciales ou de tiers | Utiliser AES-256-GCM / ChaCha20-Poly1305 standard |
+
+---
 
 ## Historique des versions
 
-- **v3.2** — Double round de diffusion par pas (lanes distantes, rotation 41 vs 17) ; burn-in 32→48 rounds ; MAC dérivé via HMAC (séparation de domaine) et élargi à l'intégralité du ciphertext (mode+len+C0+C1+stream, au lieu du stream seul).
-- **v3.1** — AEAD via MAC intégré, sorties hex/base64, burn-in 32 rounds, corrections NTT.
-- **v3.0** — Réécriture : clé publique 16 Ko→7 Ko, clé privée 8 Ko→1 Ko, 8→16 lanes, état chaotique dérivé via Ring-LWR.
+| Version | Changement |
+|---|---|
+| **v5.5** | Mode symétrique (passphrase unique, `ModeSymmetric`) ; clé privée chiffrée (SHFTKEY5 : Argon2id + AES-256-GCM) ; suite de 15 tests |
+| **v5.4** | Dual-KEM : ShiftRLWE + ML-KEM-1024 ; master_seed = HKDF(seedRLWE ⊕ sharedMLKEM) |
+| **v5.3** | SHAKE-256 remplace splitmix64+Weyl dans `sampleUniformPolyFromSeed` |
+| **v5.2** | FO⊥ transform : IND-CCA2, `rlweEncryptDet`, `decapsuleSeed`, SHFTKEY4 (+ champ Z) |
+| **v5.1** | CBD η=2 remplace la distribution gaussienne CDT |
+| **v5.0** | Remplacement du flux chaotique par AES-256-CTR seekable parallèle |
+| **≤v3.2** | Architecture flux chaotique 16 lanes (obsolète) |
 
 > [!NOTE]
-> Les ciphertexts produits par une version ne sont pas garantis lisibles par une autre version (le format de MAC a changé entre v3.1 et v3.2, par exemple). Si vous avez des fichiers `.shft` existants importants, déchiffrez-les avec la version qui les a produits avant de migrer.
+> Les ciphertexts `SHFTCT3` (≤v3.2) ne sont plus lisibles. Déchiffrer les anciens fichiers avec la version qui les a produits avant de migrer.
 
-## Contribuer
-
-Les contributions sont bienvenues, en particulier :
-- Analyse cryptographique de la couche chaotique (différentielle, linéaire, algébrique)
-- Vérification des paramètres RLWE via un [LWE estimator](https://github.com/malb/lattice-estimator)
-- Tests supplémentaires, fuzzing, vecteurs de test
+---
 
 ## Licence
 
