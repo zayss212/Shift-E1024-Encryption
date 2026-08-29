@@ -26,6 +26,8 @@
 //	v5.4 : Dual-KEM — ShiftRLWE + ML-KEM-1024 (FIPS-203, stdlib crypto/mlkem) en
 //	       parallèle ; master_seed = HKDF(seedRLWE ⊕ sharedMLKEM). Sécurisé si
 //	       l'un des deux KEM résiste. Nouveaux formats SHFTDPUB1/SHFTDKEY1.
+//	v5.5 : Mode symétrique (ModeSymmetric) — passphrase Argon2id+AES-256-CTR sans
+//	       keypair. Clé privée protégée (SHFTKEY5 = Argon2id+AES-256-GCM). Tests.
 //
 // Commandes :
 //
@@ -44,6 +46,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/sha3"
 	"encoding/binary"
 	"encoding/hex"
@@ -436,6 +439,15 @@ const (
 	ModeHybrid     Mode = iota // ShiftRLWE seul (défaut)
 	ModeHomomorphic            // opérations homomorphes
 	ModeHybridDual             // ShiftRLWE + ML-KEM-1024 (Dual-KEM)
+	ModeSymmetric              // clé symétrique unique (passphrase Argon2id)
+)
+
+// Paramètres Argon2id pour dérivation de clé (OWASP 2024, usage interactif).
+const (
+	argon2Time    = 2
+	argon2Memory  = 64 * 1024 // 64 MiB
+	argon2Threads = 4
+	argon2KeyLen  = 32
 )
 
 type CipherData struct {
@@ -445,6 +457,7 @@ type CipherData struct {
 	Mac     []byte // HMAC-SHA256 Encrypt-then-MAC
 	Len     int
 	MLKEMCt []byte // ciphertext ML-KEM-1024 (ModeHybridDual uniquement)
+	Salt    []byte // sel Argon2id 32 o (ModeSymmetric uniquement)
 }
 
 // DualPublicKey regroupe la clé publique ShiftRLWE et la clé d'encapsulation ML-KEM-1024.
@@ -908,7 +921,8 @@ func SavePublicKey(path string, pub PublicKey) error {
 	return os.WriteFile(path, buf, 0644)
 }
 
-func SavePrivateKey(path string, priv PrivateKey) error {
+// encodePrivateKeyPayload encode la clé privée en octets SHFTKEY4 (magic incluse).
+func encodePrivateKeyPayload(priv PrivateKey) []byte {
 	sCoeff := make([]uint64, N)
 	copy(sCoeff, priv.S)
 	nttInverse(sCoeff)
@@ -919,7 +933,48 @@ func SavePrivateKey(path string, priv PrivateKey) error {
 	buf = append(buf, priv.SeedA[:]...)
 	buf = append(buf, packBits55(priv.B)...)
 	buf = append(buf, priv.Z[:]...)
-	return os.WriteFile(path, buf, 0600)
+	return buf
+}
+
+// decodePrivateKeyPayload parse les octets SHFTKEY4 (magic incluse) en PrivateKey.
+func decodePrivateKeyPayload(data []byte) (PrivateKey, error) {
+	if len(data) < 8 {
+		return PrivateKey{}, errors.New("payload clé privée trop court")
+	}
+	magic := string(data[:8])
+	if magic == "SHFTKEY3" {
+		return PrivateKey{}, errors.New("format SHFTKEY3 obsolète — régénérez la paire de clés (go run main.go keygen)")
+	}
+	if magic != "SHFTKEY4" {
+		return PrivateKey{}, errors.New("payload clé privée invalide")
+	}
+	packed := (bitsPerCoeff*N + 7) / 8
+	need := 8 + N + SeedSize + packed + SeedSize
+	if len(data) < need {
+		return PrivateKey{}, errors.New("clé privée SHFTKEY4 tronquée")
+	}
+	raw := make([]int8, N)
+	for i := range raw {
+		raw[i] = int8(data[8+i])
+	}
+	s := int8ToPoly(raw)
+	nttForward(s)
+	off := 8 + N
+	var seedA [SeedSize]byte
+	copy(seedA[:], data[off:off+SeedSize])
+	off += SeedSize
+	b, err := unpackBits55(data[off:], N)
+	if err != nil {
+		return PrivateKey{}, fmt.Errorf("B invalide dans SHFTKEY4 : %w", err)
+	}
+	off += packed
+	var z [SeedSize]byte
+	copy(z[:], data[off:off+SeedSize])
+	return PrivateKey{S: s, SeedA: seedA, B: b, Z: z}, nil
+}
+
+func SavePrivateKey(path string, priv PrivateKey) error {
+	return os.WriteFile(path, encodePrivateKeyPayload(priv), 0600)
 }
 
 func LoadPublicKey(path string) (PublicKey, error) {
@@ -949,55 +1004,115 @@ func LoadPrivateKey(path string) (PrivateKey, error) {
 	if err != nil {
 		return PrivateKey{}, err
 	}
-	if len(data) < 8 {
-		return PrivateKey{}, fmt.Errorf("%s : clé privée invalide", path)
-	}
-	magic := string(data[:8])
-	if magic == "SHFTKEY3" {
-		return PrivateKey{}, fmt.Errorf("%s : format SHFTKEY3 obsolète — régénérez la paire de clés (go run main.go keygen)", path)
-	}
-	if magic != "SHFTKEY4" {
-		return PrivateKey{}, fmt.Errorf("%s : clé privée invalide", path)
-	}
-	packed := (bitsPerCoeff*N + 7) / 8
-	need := 8 + N + SeedSize + packed + SeedSize
-	if len(data) < need {
-		return PrivateKey{}, errors.New("clé privée SHFTKEY4 tronquée")
-	}
-	raw := make([]int8, N)
-	for i := range raw {
-		raw[i] = int8(data[8+i])
-	}
-	s := int8ToPoly(raw)
-	nttForward(s)
-	off := 8 + N
-	var seedA [SeedSize]byte
-	copy(seedA[:], data[off:off+SeedSize])
-	off += SeedSize
-	b, err := unpackBits55(data[off:], N)
+	priv, err := decodePrivateKeyPayload(data)
 	if err != nil {
-		return PrivateKey{}, fmt.Errorf("B invalide dans SHFTKEY4 : %w", err)
+		return PrivateKey{}, fmt.Errorf("%s : %w", path, err)
 	}
-	off += packed
-	var z [SeedSize]byte
-	copy(z[:], data[off:off+SeedSize])
-	return PrivateKey{S: s, SeedA: seedA, B: b, Z: z}, nil
+	return priv, nil
+}
+
+// SavePrivateKeyEncrypted chiffre la clé privée avec Argon2id + AES-256-GCM.
+// Format SHFTKEY5 : magic(8) + salt(32) + nonce(12) + AES-GCM(SHFTKEY4 + tag16)
+func SavePrivateKeyEncrypted(path string, priv PrivateKey, passphrase string) error {
+	plain := encodePrivateKeyPayload(priv)
+	var salt [32]byte
+	if _, err := crand.Read(salt[:]); err != nil {
+		return err
+	}
+	aesKey := argon2.IDKey([]byte(passphrase), salt[:], argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
+	block, err := aes.NewCipher(aesKey)
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := crand.Read(nonce); err != nil {
+		return err
+	}
+	ct := gcm.Seal(nil, nonce, plain, []byte("SHFTKEY5"))
+	buf := []byte("SHFTKEY5")
+	buf = append(buf, salt[:]...)
+	buf = append(buf, nonce...)
+	buf = append(buf, ct...)
+	return os.WriteFile(path, buf, 0600)
+}
+
+// LoadPrivateKeyEncrypted déchiffre un fichier SHFTKEY5 avec la passphrase.
+func LoadPrivateKeyEncrypted(path string, passphrase string) (PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	if len(data) < 8 || string(data[:8]) != "SHFTKEY5" {
+		return PrivateKey{}, fmt.Errorf("%s : pas un fichier SHFTKEY5", path)
+	}
+	if len(data) < 8+32+12 {
+		return PrivateKey{}, errors.New("SHFTKEY5 tronqué")
+	}
+	salt := data[8:40]
+	nonce := data[40:52]
+	ctBytes := data[52:]
+	aesKey := argon2.IDKey([]byte(passphrase), salt, argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
+	block, err := aes.NewCipher(aesKey)
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	plain, err := gcm.Open(nil, nonce, ctBytes, []byte("SHFTKEY5"))
+	if err != nil {
+		return PrivateKey{}, errors.New("déchiffrement SHFTKEY5 échoué : passphrase incorrecte ou fichier corrompu")
+	}
+	priv, err := decodePrivateKeyPayload(plain)
+	if err != nil {
+		return PrivateKey{}, fmt.Errorf("clé déchiffrée invalide : %w", err)
+	}
+	return priv, nil
+}
+
+// LoadPrivateKeyAuto détecte SHFTKEY4 (cleartext) vs SHFTKEY5 (chiffré) et charge en conséquence.
+// Si passphrase == "" et le fichier est SHFTKEY5, retourne une erreur demandant la passphrase.
+func LoadPrivateKeyAuto(path string, passphrase string) (PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return PrivateKey{}, err
+	}
+	if len(data) >= 8 && string(data[:8]) == "SHFTKEY5" {
+		if passphrase == "" {
+			return PrivateKey{}, fmt.Errorf("%s : clé chiffrée SHFTKEY5 — passphrase requise (-pass ou SHIFT_PASSPHRASE)", path)
+		}
+		return LoadPrivateKeyEncrypted(path, passphrase)
+	}
+	priv, err := decodePrivateKeyPayload(data)
+	if err != nil {
+		return PrivateKey{}, fmt.Errorf("%s : %w", path, err)
+	}
+	return priv, nil
 }
 
 func SerializeCipher(ct CipherData) []byte {
 	packed := (bitsPerCoeff*N + 7) / 8
-	buf := make([]byte, 0, 8+1+2*packed+MacSize+8+len(ct.MLKEMCt)+4+len(ct.Stream))
+	buf := make([]byte, 0, 8+1+2*packed+MacSize+8+len(ct.MLKEMCt)+4+len(ct.Salt)+len(ct.Stream))
 	buf = append(buf, "SHFTCT4"...)
 	buf = append(buf, byte(ct.Mode))
-	buf = writePolyBuf(buf, ct.C0)
-	buf = writePolyBuf(buf, ct.C1)
+	if ct.Mode == ModeSymmetric {
+		// Format compact : salt(32) + mac(32) + len(8) + stream
+		buf = append(buf, ct.Salt...)
+	} else {
+		buf = writePolyBuf(buf, ct.C0)
+		buf = writePolyBuf(buf, ct.C1)
+	}
 	if len(ct.Mac) == MacSize {
 		buf = append(buf, ct.Mac...)
 	} else {
 		buf = append(buf, make([]byte, MacSize)...)
 	}
 	buf = binary.LittleEndian.AppendUint64(buf, uint64(ct.Len))
-	// ModeHybridDual : MLKEMCt inséré avant le stream (taille LE-32 + données)
 	if ct.Mode == ModeHybridDual {
 		var szBuf [4]byte
 		binary.LittleEndian.PutUint32(szBuf[:], uint32(len(ct.MLKEMCt)))
@@ -1015,15 +1130,25 @@ func DeserializeCipher(data []byte) (CipherData, error) {
 	ct := CipherData{Mode: Mode(data[7])}
 	packed := (bitsPerCoeff*N + 7) / 8
 	off := 8
-	var err error
-	if ct.C0, err = unpackBits55(data[off:], N); err != nil {
-		return CipherData{}, err
+	if ct.Mode == ModeSymmetric {
+		// Format compact : salt(32) à la place de C0/C1
+		if len(data) < off+SeedSize {
+			return CipherData{}, errors.New("ciphertext symétrique tronqué (sel manquant)")
+		}
+		ct.Salt = make([]byte, SeedSize)
+		copy(ct.Salt, data[off:off+SeedSize])
+		off += SeedSize
+	} else {
+		var err error
+		if ct.C0, err = unpackBits55(data[off:], N); err != nil {
+			return CipherData{}, err
+		}
+		off += packed
+		if ct.C1, err = unpackBits55(data[off:], N); err != nil {
+			return CipherData{}, err
+		}
+		off += packed
 	}
-	off += packed
-	if ct.C1, err = unpackBits55(data[off:], N); err != nil {
-		return CipherData{}, err
-	}
-	off += packed
 	// MAC
 	if len(data) < off+MacSize {
 		return CipherData{}, errors.New("ciphertext tronqué (MAC manquant)")
@@ -1102,6 +1227,64 @@ func decodeInput(data []byte) ([]byte, error) {
 	}
 	// Raw
 	return data, nil
+}
+
+// ============================================================================
+// MODE SYMÉTRIQUE — chiffrement par passphrase unique (Argon2id + AES-256-CTR)
+// ============================================================================
+
+// symDeriveKey dérive un seed 32 o depuis passphrase + sel via Argon2id.
+func symDeriveKey(passphrase string, salt []byte) [SeedSize]byte {
+	key := argon2.IDKey([]byte(passphrase), salt, argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
+	var out [SeedSize]byte
+	copy(out[:], key)
+	return out
+}
+
+// computeSymMAC : HMAC-SHA256 sur mode || len || stream (pas de RLWE à authentifier).
+func computeSymMAC(seed *[SeedSize]byte, length int, stream []byte) []byte {
+	macKey := deriveKey(seed, "ShiftMAC-sym-v5.5")
+	mac := hmac.New(sha256.New, macKey[:])
+	mac.Write([]byte{byte(ModeSymmetric)})
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(length))
+	mac.Write(lenBuf[:])
+	mac.Write(stream)
+	return mac.Sum(nil)
+}
+
+// SymEncryptStream chiffre data avec une passphrase unique (pas de keypair requis).
+// Argon2id → seed → AES-256-CTR + HMAC-SHA256.
+func SymEncryptStream(data []byte, passphrase string) CipherData {
+	salt := make([]byte, SeedSize)
+	if _, err := crand.Read(salt); err != nil {
+		panic(err)
+	}
+	seed := symDeriveKey(passphrase, salt)
+	stream := make([]byte, len(data))
+	copy(stream, data)
+	xorKeystreamAESParallel(stream, &seed)
+	mac := computeSymMAC(&seed, len(data), stream)
+	return CipherData{Mode: ModeSymmetric, Stream: stream, Mac: mac, Len: len(data), Salt: salt}
+}
+
+// SymDecryptStream déchiffre un ciphertext ModeSymmetric avec la passphrase.
+func SymDecryptStream(ct CipherData, passphrase string) ([]byte, error) {
+	if ct.Mode != ModeSymmetric {
+		return nil, errors.New("SymDecryptStream : mode incorrect (attendu ModeSymmetric)")
+	}
+	if len(ct.Salt) != SeedSize {
+		return nil, errors.New("SymDecryptStream : sel manquant ou invalide")
+	}
+	seed := symDeriveKey(passphrase, ct.Salt)
+	got := computeSymMAC(&seed, ct.Len, ct.Stream)
+	if !hmac.Equal(got, ct.Mac) {
+		return nil, errors.New("MAC invalide : passphrase incorrecte ou ciphertext altéré")
+	}
+	plain := make([]byte, len(ct.Stream))
+	copy(plain, ct.Stream)
+	xorKeystreamAESParallel(plain, &seed)
+	return plain, nil
 }
 
 // ============================================================================
@@ -1322,9 +1505,23 @@ func fatal(f string, a ...any) {
 	os.Exit(1)
 }
 
+// resolvePassphrase retourne la passphrase depuis le flag ou l'env SHIFT_PASSPHRASE.
+func resolvePassphrase(flagVal, context string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	if v := os.Getenv("SHIFT_PASSPHRASE"); v != "" {
+		return v
+	}
+	fatal("%s : passphrase requise — -pass \"...\" ou SHIFT_PASSPHRASE=...", context)
+	return ""
+}
+
 func cmdKeygen(args []string) {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	prefix := fs.String("key", "shift", "préfixe des fichiers clés")
+	protect := fs.Bool("protect", false, "chiffrer la clé privée avec une passphrase (SHFTKEY5)")
+	pass := fs.String("pass", "", "passphrase pour -protect (ou SHIFT_PASSPHRASE)")
 	fs.Parse(args)
 	pub, key := *prefix+".pub", *prefix+".key"
 	if _, err := os.Stat(key); err == nil {
@@ -1336,22 +1533,34 @@ func cmdKeygen(args []string) {
 	if err := SavePublicKey(pub, pk); err != nil {
 		fatal("sauvegarde clé publique : %v", err)
 	}
-	if err := SavePrivateKey(key, sk); err != nil {
-		fatal("sauvegarde clé privée : %v", err)
+	if *protect {
+		pp := resolvePassphrase(*pass, "keygen -protect")
+		if err := SavePrivateKeyEncrypted(key, sk, pp); err != nil {
+			fatal("sauvegarde clé privée chiffrée : %v", err)
+		}
+	} else {
+		if err := SavePrivateKey(key, sk); err != nil {
+			fatal("sauvegarde clé privée : %v", err)
+		}
 	}
 	pubSz, _ := os.Stat(pub)
 	keySz, _ := os.Stat(key)
 	fmt.Printf("Clés générées en %v :\n", time.Since(t0).Round(time.Millisecond))
 	fmt.Printf("  publique : %-20s %6d octets\n", pub, pubSz.Size())
-	fmt.Printf("  privée   : %-20s %6d octets  (GARDEZ SECRET)\n", key, keySz.Size())
+	if *protect {
+		fmt.Printf("  privée   : %-20s %6d octets  (SHFTKEY5 — chiffrée, GARDEZ SECRET)\n", key, keySz.Size())
+	} else {
+		fmt.Printf("  privée   : %-20s %6d octets  (GARDEZ SECRET)\n", key, keySz.Size())
+	}
 }
 
 func cmdEncrypt(args []string) {
 	fs := flag.NewFlagSet("encrypt", flag.ExitOnError)
 	text := fs.String("text", "", "texte à chiffrer")
 	file := fs.String("file", "", "fichier à chiffrer")
-	pubPath := fs.String("pub", "shift.pub", "clé publique")
-	out := fs.String("out", "", "fichier de sortie (défaut : stdout pour -text, <file>.shft pour -file)")
+	pubPath := fs.String("pub", "shift.pub", "clé publique (mode asymétrique)")
+	pass := fs.String("pass", "", "passphrase mode symétrique (ou SHIFT_PASSPHRASE)")
+	out := fs.String("out", "", "fichier de sortie")
 	fmtStr := fs.String("fmt", "raw", "format de sortie : raw | hex | base64")
 	fs.Parse(args)
 
@@ -1359,82 +1568,84 @@ func cmdEncrypt(args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
-	pk, err := LoadPublicKey(*pubPath)
-	if err != nil {
-		fatal("clé publique : %v", err)
-	}
 
-	t0 := time.Now()
+	symMode := *pass != "" || os.Getenv("SHIFT_PASSPHRASE") != ""
 
+	var plaintext []byte
 	switch {
 	case *text != "" && *file != "":
 		fatal("utilise -text OU -file, pas les deux")
-
 	case *text != "":
-		ct := EncryptStream([]byte(*text), pk)
-		raw := SerializeCipher(ct)
-		encoded := encodeOutput(raw, outFmt)
-		elapsed := time.Since(t0)
-		// Nom de fichier par défaut selon le format
-		dest := *out
-		if dest == "" {
+		plaintext = []byte(*text)
+	case *file != "":
+		if plaintext, err = os.ReadFile(*file); err != nil {
+			fatal("lecture : %v", err)
+		}
+	default:
+		fatal("rien à chiffrer : -text \"...\" ou -file chemin")
+	}
+
+	t0 := time.Now()
+	var ct CipherData
+	if symMode {
+		pp := resolvePassphrase(*pass, "encrypt -pass")
+		ct = SymEncryptStream(plaintext, pp)
+	} else {
+		pk, err := LoadPublicKey(*pubPath)
+		if err != nil {
+			fatal("clé publique : %v", err)
+		}
+		ct = EncryptStream(plaintext, pk)
+	}
+	raw := SerializeCipher(ct)
+	encoded := encodeOutput(raw, outFmt)
+	elapsed := time.Since(t0)
+
+	ext := ".shft"
+	if symMode {
+		ext = ".sshft"
+	}
+	dest := *out
+	if dest == "" {
+		if *file != "" {
+			dest = *file + ext
+		} else {
 			switch outFmt {
 			case FmtHex:
 				dest = "message.hex"
 			case FmtBase64:
 				dest = "message.b64"
 			default:
-				dest = "message.shft"
+				dest = "message" + ext
 			}
 		}
-		if err := os.WriteFile(dest, encoded, 0644); err != nil {
-			fatal("écriture : %v", err)
-		}
-		fmt.Printf("Chiffré %d o → %s (%s) en %v  [MAC: %x...]\n",
-			len(*text), dest, *fmtStr, elapsed.Round(time.Microsecond), ct.Mac[:8])
-
-	case *file != "":
-		data, err := os.ReadFile(*file)
-		if err != nil {
-			fatal("lecture : %v", err)
-		}
-		ct := EncryptStream(data, pk)
-		raw := SerializeCipher(ct)
-		encoded := encodeOutput(raw, outFmt)
-		elapsed := time.Since(t0)
-		dest := *out
-		if dest == "" {
-			dest = *file + ".shft"
-		}
-		if err := os.WriteFile(dest, encoded, 0644); err != nil {
-			fatal("écriture : %v", err)
-		}
-		fmt.Printf("Chiffré %d o → %d o (%s) en %v\n  sortie : %s\n  MAC    : %x\n",
-			len(data), len(raw), *fmtStr, elapsed.Round(time.Millisecond), dest, ct.Mac)
-
-	default:
-		fatal("rien à chiffrer : -text \"...\" ou -file chemin")
 	}
+	if err := os.WriteFile(dest, encoded, 0644); err != nil {
+		fatal("écriture : %v", err)
+	}
+	mode := "asymétrique"
+	if symMode {
+		mode = "symétrique"
+	}
+	fmt.Printf("Chiffré (%s) %d o → %s (%s) en %v  [MAC: %x...]\n",
+		mode, len(plaintext), dest, *fmtStr, elapsed.Round(time.Microsecond), ct.Mac[:8])
 }
 
 func cmdDecrypt(args []string) {
 	fs := flag.NewFlagSet("decrypt", flag.ExitOnError)
-	in := fs.String("in", "", "fichier .shft à déchiffrer")
-	keyPath := fs.String("key", "shift.key", "clé privée")
+	in := fs.String("in", "", "fichier à déchiffrer")
+	keyPath := fs.String("key", "shift.key", "clé privée (mode asymétrique)")
+	pass := fs.String("pass", "", "passphrase mode symétrique (ou SHIFT_PASSPHRASE)")
+	passKey := fs.String("passkey", "", "passphrase pour déchiffrer la clé privée SHFTKEY5")
 	out := fs.String("out", "", "fichier de sortie (défaut : stdout)")
 	fs.Parse(args)
 	if *in == "" {
 		fatal("-in requis")
 	}
-	sk, err := LoadPrivateKey(*keyPath)
-	if err != nil {
-		fatal("clé privée : %v", err)
-	}
 	raw, err := os.ReadFile(*in)
 	if err != nil {
 		fatal("lecture : %v", err)
 	}
-	// Détection automatique hex/base64
 	raw, err = decodeInput(raw)
 	if err != nil {
 		fatal("décodage : %v", err)
@@ -1444,7 +1655,21 @@ func cmdDecrypt(args []string) {
 		fatal("désérialisation : %v", err)
 	}
 	t0 := time.Now()
-	plain, err := DecryptStream(ct, sk)
+	var plain []byte
+	if ct.Mode == ModeSymmetric {
+		pp := resolvePassphrase(*pass, "decrypt (mode symétrique)")
+		plain, err = SymDecryptStream(ct, pp)
+	} else {
+		pkPass := *passKey
+		if pkPass == "" {
+			pkPass = os.Getenv("SHIFT_PASSPHRASE")
+		}
+		sk, err2 := LoadPrivateKeyAuto(*keyPath, pkPass)
+		if err2 != nil {
+			fatal("clé privée : %v", err2)
+		}
+		plain, err = DecryptStream(ct, sk)
+	}
 	if err != nil {
 		fatal("déchiffrement : %v", err)
 	}
@@ -1661,28 +1886,41 @@ func cmdBench(args []string) {
 // ============================================================================
 
 func usage() {
-	fmt.Printf(`ShiftEncryption v5.4 — ShiftRLWE N=%d + AES-256-CTR + HMAC-SHA256
-  Mode simple  : RLWE FO⊥ IND-CCA2 (SHFTKEY4)
-  Mode dual    : ShiftRLWE + ML-KEM-1024 (SHFTDKEY1) — sécurisé si l'un des KEM résiste
+	fmt.Printf(`ShiftEncryption v5.5 — ShiftRLWE N=%d + AES-256-CTR + HMAC-SHA256
 
-Commandes simple :
-  keygen   [-key prefix]                         Génère une paire de clés SHFTKEY4
-  encrypt  -text "..." | -file path              Chiffre (ShiftRLWE)
-           [-pub k.pub] [-out path] [-fmt raw|hex|base64]
-  decrypt  -in path [-key k.key] [-out path]     Déchiffre
+Modes :
+  asymétrique  clé publique/privée RLWE (SHFTKEY4/SHFTKEY5)
+  dual         ShiftRLWE + ML-KEM-1024 en parallèle
+  symétrique   passphrase unique — partagez le mot de passe, pas une keypair
 
-Commandes dual (ShiftRLWE + ML-KEM-1024) :
-  dkeygen  [-key prefix]                         Génère une paire de clés duales
-  dencrypt -text "..." | -file path              Chiffre (dual)
-           [-pub k.dpub] [-out path] [-fmt raw|hex|base64]
-  ddecrypt -in path [-key k.dkey] [-out path]    Déchiffre (dual)
+Commandes :
+  keygen    [-key prefix] [-protect [-pass "..."]]    Génère une keypair (SHFTKEY4)
+                                                      -protect → SHFTKEY5 (chiffré Argon2id)
+  encrypt   -text "..." | -file path                  Chiffre
+            [-pub k.pub] [-out path] [-fmt raw|hex|base64]
+            [-pass "..."]                             → mode symétrique (pas de keypair)
+  decrypt   -in path [-out path]
+            [-key k.key] [-passkey "..."]             mode asymétrique (SHFTKEY4/5)
+            [-pass "..."]                             mode symétrique (auto-détecté)
 
-Benchmark :
-  bench    [-size MB] [-iter N]
+  dkeygen   [-key prefix]                             Keypair duale (SHFTDKEY1)
+  dencrypt  -text "..." | -file path [-pub k.dpub]   Chiffre (dual)
+  ddecrypt  -in path [-key k.dkey]                   Déchiffre (dual)
+
+  bench     [-size MB] [-iter N]
 
 Exemples :
+  # Asymétrique
   go run main.go keygen
-  go run main.go encrypt -text "bonjour" -fmt hex
+  go run main.go keygen -protect -pass "motdepasse"
+  go run main.go encrypt -text "bonjour" -pub shift.pub
+  go run main.go decrypt -in message.shft -key shift.key
+
+  # Symétrique (clé unique partagée)
+  go run main.go encrypt -text "secret" -pass "motdepasse"
+  go run main.go decrypt -in message.sshft -pass "motdepasse"
+
+  # Dual post-quantique
   go run main.go dkeygen -key quantum
   go run main.go dencrypt -text "top secret" -pub quantum.dpub
   go run main.go ddecrypt -in message.dshft -key quantum.dkey
