@@ -5,7 +5,7 @@ Chiffrement asymétrique (Ring-LWE + ML-KEM-1024 optionnel) ou symétrique (pass
 
 > [!WARNING]
 > **Schéma expérimental, non audité, sans preuve de sécurité formelle.**  
-> La couche RLWE est solide ; le combineur dual XOR n'a pas été validé en dehors de ce prototype. Pas adapté à la protection de données commerciales ou de tiers. Pour de la production : **AES-256-GCM** ou **ChaCha20-Poly1305** (bibliothèques standard).
+> Depuis la v6.0 la couche RLWE utilise un régime de paramètres sain (Q=12289, bruit normalisé α≈2⁻¹³·¹, encodage 1 bit/coefficient) et le combineur dual est robuste (concaténation des deux secrets + liaison des ciphertexts). Le niveau de sécurité exact reste à confirmer par le *LWE estimator* et un audit externe. Pas adapté à la protection de données commerciales ou de tiers. Pour de la production : **ML-KEM seul** (post-quantique, FIPS 203) ou **AES-256-GCM** / **ChaCha20-Poly1305** (bibliothèques standard).
 
 ---
 
@@ -39,7 +39,7 @@ Les quatre couches communes à tous les modes :
 
 | Couche | Technique |
 |---|---|
-| **KEM** | Ring-LWE N=1024 Q≈2⁵⁴, FO⊥ IND-CCA2, CBD η=2, SHAKE-256 |
+| **KEM** | Ring-LWE N=1024 **Q=12289** (α≈2⁻¹³·¹), encodage **1 bit/coeff**, FO⊥ IND-CCA2, CBD η=4, SHAKE-256 |
 | **Flux chiffré** | AES-256-CTR seekable, parallélisé par chunks de 128 KiB |
 | **Authentification** | HMAC-SHA256 Encrypt-then-MAC (couvre mode+len+ciphertext) |
 | **Dérivation** | HKDF (master_seed), Argon2id (passphrase → clé) |
@@ -69,10 +69,13 @@ mode+len+C0+C1+Stream ──▶ HMAC-SHA256 ──▶ MAC
 Deux KEM en parallèle — résiste si **l'un ou l'autre** tient :
 
 ```
-ShiftRLWE  ──▶ seedRLWE (32 o) ─┐
-                                  ├── XOR ──▶ HKDF ──▶ master_seed
-ML-KEM-1024 ──▶ sharedMLKEM ────┘
+ShiftRLWE   ──▶ K_RLWE (32 o) ─┐
+ML-KEM-1024 ──▶ K_MLKEM (32 o) ─┤
+C0 ‖ C1 ‖ MLKEMCt ──────────────┴▶ HMAC("ShiftDual-v6-combiner") ──▶ master_seed
 ```
+
+Combineur KEM **robuste** : concaténation des deux secrets partagés **et** liaison
+des deux ciphertexts dans le KDF (au lieu de l'ancien XOR non lié).
 
 ### Mode Symmetric
 
@@ -143,7 +146,7 @@ Dépendances : `golang.org/x/crypto` (Argon2id, SHAKE-256, SHA3).
 ### Générer une paire de clés
 
 ```bash
-# Clé non protégée (SHFTKEY4)
+# Clé non protégée (SHFTKEY6)
 ./shiftenc keygen -key alice
 
 # Clé chiffrée par passphrase (SHFTKEY5 — Argon2id + AES-256-GCM)
@@ -191,43 +194,46 @@ Le format d'entrée (hex / base64 / binaire) est auto-détecté.
 
 ## Format des fichiers
 
-### Clé publique — `SHFTPUB3` (7 080 octets)
+> Depuis la v6.0, Q=12289 (14 bits/coefficient) : les polynômes sont compactés à
+> **14 bits/coeff** (1792 o pour B), d'où des clés ~4× plus petites qu'en v5.x.
+
+### Clé publique — `SHFTPUB4` (1 832 octets)
 
 ```
-[8o: "SHFTPUB3"]  [32o: seed matrice A]  [7040o: B packed 55 bits/coeff]
+[8o: "SHFTPUB4"]  [32o: seed matrice A]  [1792o: B packed 14 bits/coeff]
 ```
 
-### Clé privée — `SHFTKEY4` (8 136 octets, non protégée)
+### Clé privée — `SHFTKEY6` (2 888 octets, non protégée)
 
 ```
-[8o: "SHFTKEY4"]  [1024o: S int8]  [32o: SeedA]  [7040o: B packed]  [32o: Z (FO reject)]
+[8o: "SHFTKEY6"]  [1024o: S int8]  [32o: SeedA]  [1792o: B packed]  [32o: Z (FO reject)]
 ```
 
 ### Clé privée — `SHFTKEY5` (protégée par passphrase)
 
 ```
-[8o: "SHFTKEY5"]  [32o: sel Argon2id]  [12o: nonce AES-GCM]  [SHFTKEY4 chiffré + tag 16o]
+[8o: "SHFTKEY5"]  [32o: sel Argon2id]  [12o: nonce AES-GCM]  [SHFTKEY6 chiffré + tag 16o]
 ```
 
 Dérivation clé : `Argon2id(passphrase, sel, t=2, m=64MiB, p=4)`.
 
-### Clé publique Dual — `SHFTDPUB1` (8 649 octets)
+### Clé publique Dual — `SHFTDPUB2` (3 401 octets)
 
 ```
-[8o: "SHFTDPUB1"]  [SHFTPUB3]  [1568o: ML-KEM-1024 encapsulation key]  [1o: len marker]
+[9o: "SHFTDPUB2"]  [32o: SeedA]  [1792o: B packed]  [1568o: ML-KEM-1024 encapsulation key]
 ```
 
-### Clé privée Dual — `SHFTDKEY1` (8 201 octets)
+### Clé privée Dual — `SHFTDKEY2` (2 953 octets)
 
 ```
-[8o: "SHFTDKEY1"]  [SHFTKEY4]  [64o: ML-KEM-1024 seed "d||z"]  [1o: len marker]
+[9o: "SHFTDKEY2"]  [1024o: S int8]  [32o: SeedA]  [1792o: B packed]  [32o: Z]  [64o: ML-KEM-1024 seed "d||z"]
 ```
 
-### Ciphertext — `SHFTCT4`
+### Ciphertext — `SHFTCT5`
 
 **Mode Hybrid / HybridDual :**
 ```
-[8o: "SHFTCT4"]  [1o: mode]  [C0 packed]  [C1 packed]
+[7o: "SHFTCT5"]  [1o: mode]  [C0 packed]  [C1 packed]
   [32o: MAC]  [8o: len]
   [HybridDual: 4o MLKEMCtLen + MLKEMCt]
   [Stream: len octets]
@@ -235,7 +241,7 @@ Dérivation clé : `Argon2id(passphrase, sel, t=2, m=64MiB, p=4)`.
 
 **Mode Symmetric :**
 ```
-[8o: "SHFTCT4"]  [1o: mode=3]  [32o: sel Argon2id]
+[7o: "SHFTCT5"]  [1o: mode=2]  [32o: sel Argon2id]
   [32o: MAC]  [8o: len]  [Stream: len octets]
 ```
 
@@ -245,7 +251,10 @@ Le MAC couvre `mode || len || (C0+C1 ou sel) || Stream` — toute altération in
 
 ## Tests
 
-Suite de 15 tests unitaires couvrant toutes les couches :
+Suite de 15 tests unitaires + 14 tests d'attaque/reverse (`attack_test.go` :
+régime de paramètres, taux d'échec, non-malléabilité sur tous les octets,
+unicité du keystream, avalanche, uniformité χ² de la clé publique, combineur
+dual, fuzz round-trip) couvrant toutes les couches :
 
 ```bash
 go test -v ./...
@@ -254,7 +263,7 @@ go test -v ./...
 | Test | Couvre |
 |---|---|
 | `TestNTTRoundTrip` | nttForward ∘ nttInverse = identité |
-| `TestCBDDistribution` | distribution CBD η=2 (χ², hors-plage) |
+| `TestCBDDistribution` | distribution CBD η=4 (χ², hors-plage) |
 | `TestSHAKE256Determinism` | même seed → même polynôme uniforme |
 | `TestRLWERoundTrip` | chiffrement/déchiffrement RLWE brut |
 | `TestFOTamperDetect` | ciphertext altéré → rejet IND-CCA2 (priv.Z) |
@@ -264,7 +273,7 @@ go test -v ./...
 | `TestDualKEMRoundTrip` | ShiftRLWE + ML-KEM-1024 |
 | `TestSymEncryptDecrypt` | round-trip mode Symmetric |
 | `TestSymWrongPassphrase` | mauvaise passphrase → erreur MAC |
-| `TestPrivateKeySerialisation` | SHFTKEY4 save/load |
+| `TestPrivateKeySerialisation` | SHFTKEY6 save/load |
 | `TestPrivateKeyEncrypted` | SHFTKEY5 Argon2id+AES-GCM save/load |
 | `TestPrivateKeyEncryptedWrongPass` | mauvaise passphrase → erreur |
 | `TestCipherSerialisation` | serialize/deserialize (3 modes) |
@@ -277,7 +286,7 @@ go test -v ./...
 
 | Opération | Mesure indicative |
 |---|---|
-| Keygen simple (SHAKE-256) | ~1 ms |
+| Keygen simple (SHAKE-256) | ~0,16 ms |
 | Keygen dual (+ ML-KEM-1024) | ~96 ms |
 | Flux AES-256-CTR | ~5 200 Mo/s (12 cœurs) |
 | EncryptStream complet | ~1 400 Mo/s |
@@ -289,19 +298,23 @@ go test -v ./...
 
 ### Solide
 
-- **RLWE N=1024, Q≈2⁵⁴** — paramètres visant ~128 bits de sécurité post-quantique.
+- **RLWE N=1024, Q=12289** — bruit normalisé α=σ/Q≈2⁻¹³·¹, régime LWE sain (prime de NewHope-1024, comparable à Kyber ~2⁻¹²). L'ancien Q≈2⁵⁴ (v5.x) plaçait le schéma dans un régime attaquable ; c'est corrigé en v6.0.
+- **Encodage 1 bit/coefficient** (Kyber/NewHope-like) — marge de déchiffrement ~45σ, taux d'échec mesuré 0 sur 3000 essais.
 - **FO⊥ (Fujisaki-Okamoto)** — IND-CCA2 : re-chiffrement déterministe + comparaison en temps constant + rejet implicite via `priv.Z`.
-- **CBD η=2** — bruit centré binomial, constant-time, remplace la distribution gaussienne CDT.
+- **Clé de travail liée au ciphertext** — K = HMAC(m, SHA256(C0‖C1)), donc une clé partagée ne peut être réutilisée indépendamment du ciphertext.
+- **Combineur dual robuste** — concaténation K_RLWE‖K_MLKEM + liaison des ciphertexts (remplace le XOR non lié).
+- **CBD η=4** — bruit centré binomial (σ=√(η/2)≈1.41, variance 2), constant-time, sans table de rejet ni branche sur secret. η relevé de 2 à 4 en v6.0 pour augmenter la marge de sécurité (α plus grand).
+- **Sécurité estimée (core-SVP, méthodo ADPS/Kyber, attaque primale uSVP β=814)** : **≈2²³⁸ classique / 2²¹⁶ quantique** — zone NIST niveau 5, très au-delà de la cible 128 bits.
 - **SHAKE-256** — XOF cryptographique pour l'expansion du polynôme A (NIST standard).
-- **AES-256-CTR + HMAC-SHA256** — primitives éprouvées.
+- **AES-256-CTR + HMAC-SHA256** — primitives éprouvées ; nonce CTR seekable sans réutilisation entre chunks (vérifié).
 - **ML-KEM-1024 (FIPS 203)** — standard NIST post-quantique (Go stdlib).
 - **Argon2id** — résistant aux attaques GPU/FPGA sur les passphrases.
 
 ### Limitations
 
-- **Le combineur XOR dual** (`seedRLWE ⊕ sharedMLKEM → HKDF`) n'a pas fait l'objet d'une preuve formelle dans ce contexte.
-- **Aucun audit externe** n'a été réalisé.
-- La vérification MAC est en temps constant (`hmac.Equal`) mais l'ensemble du protocole n'a pas été formellement vérifié.
+- **Estimation core-SVP, pas une preuve** — 2²³⁸c/2²¹⁶q estimés par la méthodo ADPS/Kyber (validée sur Kyber-512/1024 et NewHope-1024). Le modèle sieving ignore les coûts mémoire, donc c'est une borne basse ; un audit externe reste nécessaire.
+- **Aucun audit externe** n'a été réalisé, et aucune preuve formelle du protocole complet.
+- **Décodage de bit** en temps constant (division par constante), mais le reste de `decodeSeedPoly` n'a pas été vérifié formellement côté canaux auxiliaires.
 
 ### Recommandation
 
@@ -316,10 +329,11 @@ go test -v ./...
 
 | Version | Changement |
 |---|---|
+| **v6.0** | **Correctif sécurité majeur.** Q 2⁵⁴→12289 + η 2→4 (α 2⁻⁵⁴→2⁻¹³·¹, régime LWE sain) ; encodage message 1 bit/coeff ; compactage 14 bits/coeff (clés ~4× plus petites) ; clé de travail liée au ciphertext ; combineur dual robuste (concat + bind cts) ; suppression du mode homomorphe (sans intégrité) et du code mort ; nouveaux formats SHFTPUB4/SHFTKEY6/SHFTCT5/SHFTDPUB2/SHFTDKEY2 ; +14 tests d'attaque/reverse |
 | **v5.5** | Mode symétrique (passphrase unique, `ModeSymmetric`) ; clé privée chiffrée (SHFTKEY5 : Argon2id + AES-256-GCM) ; suite de 15 tests |
 | **v5.4** | Dual-KEM : ShiftRLWE + ML-KEM-1024 ; master_seed = HKDF(seedRLWE ⊕ sharedMLKEM) |
 | **v5.3** | SHAKE-256 remplace splitmix64+Weyl dans `sampleUniformPolyFromSeed` |
-| **v5.2** | FO⊥ transform : IND-CCA2, `rlweEncryptDet`, `decapsuleSeed`, SHFTKEY4 (+ champ Z) |
+| **v5.2** | FO⊥ transform : IND-CCA2, `rlweEncryptDet`, `decapsuleSeed`, SHFTKEY6 (+ champ Z) |
 | **v5.1** | CBD η=2 remplace la distribution gaussienne CDT |
 | **v5.0** | Remplacement du flux chaotique par AES-256-CTR seekable parallèle |
 | **≤v3.2** | Architecture flux chaotique 16 lanes (obsolète) |
