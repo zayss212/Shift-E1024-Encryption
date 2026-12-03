@@ -1,6 +1,6 @@
-// ShiftEncryption v5.0 — prototype de recherche
+// ShiftEncryption v6.0 — prototype de recherche
 //
-//	COUCHE 1 : RLWE sur R_q = Z_q[X]/(X^N+1), N=1024, Q~2^54
+//	COUCHE 1 : RLWE sur R_q = Z_q[X]/(X^N+1), N=1024, Q=12289, η=4 (α≈2^-13.1)
 //	COUCHE 2 : AES-256-CTR seekable (keystream parallèle par chunk,
 //	           clé dérivée du seed RLWE via HMAC-SHA256)
 //	COUCHE 3 : XOR intégré dans AES-CTR XorKeyStream (AES-NI natif)
@@ -19,15 +19,23 @@
 //	       de rejet, sans branche sur secret. Variance = η/2 = 1.
 //	v5.2 : transformée Fujisaki-Okamoto (FO⊥) sur la couche RLWE → IND-CCA2 ;
 //	       chiffrement déterministe + re-chiffrement + rejet implicite constant-time.
-//	       Format clé privée mis à jour (SHFTKEY4).
+//	       Format clé privée mis à jour (SHFTKEY6).
 //	v5.3 : SHAKE-256 (Keccak XOF) remplace splitmix64+Weyl pour
 //	       sampleUniformPolyFromSeed — équivalent cryptographique du SampleNTT
 //	       de ML-KEM/FIPS-203. Keygen 43ms → 1ms (XOF batché vs rejection loop).
 //	v5.4 : Dual-KEM — ShiftRLWE + ML-KEM-1024 (FIPS-203, stdlib crypto/mlkem) en
 //	       parallèle ; master_seed = HKDF(seedRLWE ⊕ sharedMLKEM). Sécurisé si
-//	       l'un des deux KEM résiste. Nouveaux formats SHFTDPUB1/SHFTDKEY1.
+//	       l'un des deux KEM résiste. Nouveaux formats SHFTDPUB2/SHFTDKEY2.
 //	v5.5 : Mode symétrique (ModeSymmetric) — passphrase Argon2id+AES-256-CTR sans
 //	       keypair. Clé privée protégée (SHFTKEY5 = Argon2id+AES-256-GCM). Tests.
+//	v6.0 : CORRECTIF SÉCURITÉ MAJEUR. Q 2^54→12289, η 2→4 : le bruit normalisé
+//	       α=σ/Q passe de 2^-54 (régime cassé, attaquable) à ~2^-13.1 (régime LWE
+//	       sain, cf. NewHope-1024/Kyber). Encodage message 1 bit/coefficient (Kyber-like)
+//	       au lieu d'1 octet/coeff. Compactage 14 bits/coeff. Liaison de la clé de
+//	       travail au ciphertext (K = HMAC(m, H(C0||C1))). Combineur dual robuste :
+//	       concat(K_RLWE,K_MLKEM) + bind des ciphertexts au lieu du XOR. Suppression
+//	       du mode homomorphe (sans intégrité, incompatible petit Q) et du code mort.
+//	       Nouveaux formats SHFTPUB4/SHFTKEY6/SHFTCT5/SHFTDPUB2/SHFTDKEY2.
 //
 // Commandes :
 //
@@ -46,13 +54,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"golang.org/x/crypto/argon2"
-	"golang.org/x/crypto/sha3"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/sha3"
 	"io"
 	"math"
 	"math/bits"
@@ -69,24 +77,30 @@ import (
 // ============================================================================
 
 const (
-	N                = 1024    // degré du polynôme (Ring-LWE)
-	P         uint64 = 256     // modulus de compression (messages ∈ [0,P))
-	EtaCBD           = 2       // paramètre η CBD — std dev ≈ 1.0, timing-safe
-	SeedSize         = 32      // taille graine en octets
-	ChunkSize        = 1 << 17 // 128 KiB par goroutine
-	MacSize          = 32      // HMAC-SHA256 = 32 octets
+	N         = 1024    // degré du polynôme (Ring-LWE)
+	EtaCBD    = 4       // paramètre η CBD — std dev σ=√(η/2)≈1.41, timing-safe
+	SeedSize  = 32      // taille graine en octets
+	ChunkSize = 1 << 17 // 128 KiB par goroutine
+	MacSize   = 32      // HMAC-SHA256 = 32 octets
+
+	// Q : premier NTT-friendly (Q ≡ 1 mod 2N), choisi PETIT à dessein.
+	// La dureté de Ring-LWE dépend du bruit normalisé α = σ/Q, pas de Q seul :
+	// un Q énorme avec σ≈1 (ancien régime 2^54) rend le réseau FACILE à attaquer.
+	// Ici Q=12289 (le premier de NewHope-1024) avec η=4 (σ=√2≈1.41) donne
+	// α ≈ 1.41/12289 ≈ 2^-13.1, un régime LWE sain comparable à Kyber (~2^-12).
+	// Encodage 1 bit/coefficient (seed 256 bits sur 256 coeffs) → marge de
+	// déchiffrement ~34σ, taux d'échec ≈ 0.
+	Q            uint64 = 12289
+	halfQ        uint64 = Q / 2 // encodage 1 bit/coeff : bit b -> b*halfQ
+	bitsPerCoeff        = 14    // ceil(log2 Q) — compactage des polynômes
 )
 
 var (
-	Q       uint64
-	Delta   uint64
 	qMask   uint64
 	invN    uint64
 	psis    [N]uint64
 	invPsis [N]uint64
-	lwrA    [N]uint64 // polynôme public fixe pour la dérivation Ring-LWR
 )
-
 
 // ============================================================================
 // ARITHMÉTIQUE MODULAIRE
@@ -107,11 +121,10 @@ func subMod(a, b uint64) uint64 {
 	return a + Q - b
 }
 
-// mulMod : a,b < Q < 2^55 → hi < Q → bits.Div64 valide (hi < diviseur).
+// mulMod : a,b < Q ≈ 2^14 → a*b < 2^28, pas de débordement 64 bits.
+// Q étant une const, `% Q` est compilé en multiplication-décalage (temps constant).
 func mulMod(a, b uint64) uint64 {
-	hi, lo := bits.Mul64(a, b)
-	_, r := bits.Div64(hi, lo, Q)
-	return r
+	return (a * b) % Q
 }
 
 func powMod(base, exp uint64) uint64 {
@@ -198,16 +211,12 @@ func bitrev(x, logN uint) uint {
 	return r
 }
 
-// init : trouve Q, calcule tables NTT et polynôme lwrA
+// init : vérifie Q et calcule les tables NTT.
 func init() {
-	const mod = 2 * N
-	// Q ≡ 1 (mod 2N) pour que les racines 2N-ièmes existent dans Z_Q
-	q := uint64(1)<<54 + uint64(mod) + 1
-	for !isPrime(q) {
-		q += mod
+	// Q doit être premier et ≡ 1 (mod 2N) pour que les racines 2N-ièmes existent.
+	if Q%(2*N) != 1 || !isPrime(Q) {
+		panic("paramètre Q invalide : doit être premier et ≡ 1 (mod 2N)")
 	}
-	Q = q
-	Delta = Q / P
 	qMask = (uint64(1) << uint(bits.Len64(Q))) - 1
 
 	// Racine primitive 2N-ième de l'unité : psi^N ≡ -1 (mod Q)
@@ -227,11 +236,6 @@ func init() {
 		invPsis[i] = powModM(invPsi, uint64(r), Q)
 	}
 	invN = powModM(N, Q-2, Q)
-
-	// lwrA : polynôme public fixe pour Ring-LWR (domaine NTT)
-	p := sampleUniformPolyFromSeed([]byte("ShiftEncryption-LWR-Domain-v3\x00\x00"))
-	nttForward(p)
-	copy(lwrA[:], p)
 }
 
 // ============================================================================
@@ -291,10 +295,10 @@ func sampleUniformPolyFromSeed(seed []byte) []uint64 {
 	xof := sha3.NewShake256()
 	xof.Write(seed)
 	p := make([]uint64, N)
-	var buf [8]byte
+	var buf [2]byte // 14 bits utiles → 2 octets suffisent (Q < 2^14)
 	for i := 0; i < N; {
 		xof.Read(buf[:])
-		v := binary.LittleEndian.Uint64(buf[:]) & qMask
+		v := uint64(binary.LittleEndian.Uint16(buf[:])) & qMask
 		if v < Q {
 			p[i] = v
 			i++
@@ -303,47 +307,42 @@ func sampleUniformPolyFromSeed(seed []byte) []uint64 {
 	return p
 }
 
-func sampleUniformPoly(dst []uint64) {
-	for i := range dst {
-		for {
-			v := randUint64() & qMask
-			if v < Q {
-				dst[i] = v
-				break
-			}
-		}
+// cbdMask et cbdStep : un échantillon CBD_η consomme 2η bits d'une source.
+const (
+	cbdMask = (uint64(1) << EtaCBD) - 1 // η bits de poids faible
+	cbdStep = 2 * EtaCBD                // bits consommés par échantillon
+)
+
+// cbdSample extrait un échantillon CBD_η depuis le mot w à partir de `shift` :
+// a=popcount(bits[0:η]), b=popcount(bits[η:2η]), résultat = (a−b) mod Q.
+// Constant-time : pas de rejet, pas de table, pas de branche sur secret.
+func cbdSample(w uint64, shift uint) uint64 {
+	a := int64(bits.OnesCount64((w >> shift) & cbdMask))
+	b := int64(bits.OnesCount64((w >> (shift + EtaCBD)) & cbdMask))
+	if v := a - b; v >= 0 {
+		return uint64(v)
+	} else {
+		return Q - uint64(-v)
 	}
 }
 
-// sampleCBDPoly remplit dst avec N échantillons CBD_η (η=EtaCBD=2).
-// Chaque sample consomme 2η=4 bits : a=popcount(bits[0:η]), b=popcount(bits[η:2η]),
-// résultat = a−b ∈ {-η,…,η}. Constant-time : pas de rejet, pas de table, pas de branche sur secret.
-// Distribution : P(0)=6/16, P(±1)=4/16, P(±2)=1/16 — variance = η/2 = 1.
-// 64 bits → 16 samples ; N=1024 → 64 appels randUint64.
+// sampleCBDPoly remplit dst avec N échantillons CBD_η (η=EtaCBD).
+// Résultat ∈ {-η,…,η}. Pour η=4 : P(0)=70/256, P(±1)=56/256, P(±2)=28/256,
+// P(±3)=8/256, P(±4)=1/256 — variance = η/2 = 2. 64 bits → ⌊64/2η⌋=8 échantillons.
 func sampleCBDPoly(dst []uint64) {
 	i := 0
 	for i < len(dst) {
 		r := randUint64()
-		for shift := uint(0); shift < 64 && i < len(dst); shift += 4 {
-			nibble := (r >> shift) & 0xF
-			a := int64(bits.OnesCount64(nibble & 0x3))        // popcount bits [0:η]
-			b := int64(bits.OnesCount64((nibble >> 2) & 0x3)) // popcount bits [η:2η]
-			v := a - b
-			if v >= 0 {
-				dst[i] = uint64(v)
-			} else {
-				dst[i] = Q - uint64(-v)
-			}
+		for shift := uint(0); shift+cbdStep <= 64 && i < len(dst); shift += cbdStep {
+			dst[i] = cbdSample(r, shift)
 			i++
 		}
 	}
 }
 
 // ============================================================================
-// COMPRESSION POLYNOMIALE — 55 bits / coefficient (Q < 2^55)
+// COMPRESSION POLYNOMIALE — bitsPerCoeff bits / coefficient (14 bits, Q < 2^14)
 // ============================================================================
-
-const bitsPerCoeff = 55
 
 func packBits55(p []uint64) []byte {
 	n := len(p)
@@ -437,7 +436,6 @@ type Mode uint8
 
 const (
 	ModeHybrid     Mode = iota // ShiftRLWE seul (défaut)
-	ModeHomomorphic            // opérations homomorphes
 	ModeHybridDual             // ShiftRLWE + ML-KEM-1024 (Dual-KEM)
 	ModeSymmetric              // clé symétrique unique (passphrase Argon2id)
 )
@@ -504,78 +502,40 @@ func GenerateKeyPair() (PublicKey, PrivateKey) {
 	return pub, priv
 }
 
-func rlweEncrypt(msg []uint64, pub PublicKey) (c0, c1 []uint64) {
-	u := make([]uint64, N)
-	e1 := make([]uint64, N)
-	e2 := make([]uint64, N)
-	sampleCBDPoly(u)
-	sampleCBDPoly(e1)
-	sampleCBDPoly(e2)
-	for i := range e1 {
-		e1[i] = addMod(e1[i], mulMod(Delta, msg[i]))
+// encodeSeedPoly encode une graine 32 o en polynôme message : 1 bit par
+// coefficient (coeffs 0..255), bit b codé comme b*halfQ. Coeffs 256..1023 = 0.
+// C'est l'encodage « message » de Kyber/NewHope : il tolère un bruit jusqu'à
+// Q/4 par coefficient, d'où une marge énorme à σ≈1.
+func encodeSeedPoly(seed *[SeedSize]byte) []uint64 {
+	msg := make([]uint64, N)
+	for i := 0; i < SeedSize; i++ {
+		b := seed[i]
+		for j := 0; j < 8; j++ {
+			msg[i*8+j] = uint64((b>>uint(j))&1) * halfQ
+		}
 	}
-	nttForward(u)
-	nttForward(e1)
-	nttForward(e2)
-	c0, c1 = make([]uint64, N), make([]uint64, N)
-	for i := range c0 {
-		c0[i] = addMod(mulMod(pub.B[i], u[i]), e1[i])
-		c1[i] = addMod(mulMod(pub.A[i], u[i]), e2[i])
-	}
-	return
+	return msg
 }
 
-func rlweDecrypt(c0, c1 []uint64, priv PrivateKey) []uint64 {
+// decodeSeedPoly déchiffre (c0,c1) et décode les 256 bits de poids faible en
+// graine 32 o. Le décodage de bit `((2d + halfQ)/Q) & 1` est en temps constant
+// (Q est une const → division compilée en multiplication-décalage).
+func decodeSeedPoly(c0, c1 []uint64, priv PrivateKey) [SeedSize]byte {
 	d := make([]uint64, N)
 	for i := range d {
 		d[i] = subMod(c0[i], mulMod(c1[i], priv.S[i]))
 	}
 	nttInverse(d)
-	msg := make([]uint64, N)
-	for i := range msg {
-		msg[i] = ((d[i]*P + Q/2) / Q) % P
+	var seed [SeedSize]byte
+	for i := 0; i < SeedSize; i++ {
+		var b byte
+		for j := 0; j < 8; j++ {
+			bit := byte(((2*d[i*8+j] + halfQ) / Q) & 1)
+			b |= bit << uint(j)
+		}
+		seed[i] = b
 	}
-	return msg
-}
-
-func EncryptValues(values []byte, pub PublicKey) (CipherData, error) {
-	if len(values) > N {
-		return CipherData{}, fmt.Errorf("EncryptValues : %d > N=%d", len(values), N)
-	}
-	msg := make([]uint64, N)
-	for i, v := range values {
-		msg[i] = uint64(v)
-	}
-	c0, c1 := rlweEncrypt(msg, pub)
-	return CipherData{Mode: ModeHomomorphic, C0: c0, C1: c1, Len: len(values)}, nil
-}
-
-func DecryptValues(ct CipherData, priv PrivateKey) ([]byte, error) {
-	if ct.Mode != ModeHomomorphic {
-		return nil, errors.New("mode incorrect")
-	}
-	msg := rlweDecrypt(ct.C0, ct.C1, priv)
-	out := make([]byte, ct.Len)
-	for i := range out {
-		out[i] = byte(msg[i])
-	}
-	return out, nil
-}
-
-func HomomorphicAdd(a, b CipherData) (CipherData, error) {
-	if a.Mode != ModeHomomorphic || b.Mode != ModeHomomorphic {
-		return CipherData{}, errors.New("HomomorphicAdd : mode incorrect")
-	}
-	r0, r1 := make([]uint64, N), make([]uint64, N)
-	for i := range r0 {
-		r0[i] = addMod(a.C0[i], b.C0[i])
-		r1[i] = addMod(a.C1[i], b.C1[i])
-	}
-	l := a.Len
-	if b.Len > l {
-		l = b.Len
-	}
-	return CipherData{Mode: ModeHomomorphic, C0: r0, C1: r1, Len: l}, nil
+	return seed
 }
 
 // ============================================================================
@@ -621,21 +581,13 @@ func (f *foCSPRNG) nextUint64() uint64 {
 	return v
 }
 
-// sampleCBDPolyFrom remplit dst avec CBD_η=2 en utilisant rng (déterministe).
+// sampleCBDPolyFrom remplit dst avec CBD_η en utilisant rng (déterministe, FO).
 func sampleCBDPolyFrom(dst []uint64, rng *foCSPRNG) {
 	i := 0
 	for i < len(dst) {
 		r := rng.nextUint64()
-		for shift := uint(0); shift < 64 && i < len(dst); shift += 4 {
-			nibble := (r >> shift) & 0xF
-			a := int64(bits.OnesCount64(nibble & 0x3))
-			b := int64(bits.OnesCount64((nibble >> 2) & 0x3))
-			v := a - b
-			if v >= 0 {
-				dst[i] = uint64(v)
-			} else {
-				dst[i] = Q - uint64(-v)
-			}
+		for shift := uint(0); shift+cbdStep <= 64 && i < len(dst); shift += cbdStep {
+			dst[i] = cbdSample(r, shift)
 			i++
 		}
 	}
@@ -643,6 +595,7 @@ func sampleCBDPolyFrom(dst []uint64, rng *foCSPRNG) {
 
 // rlweEncryptDet : chiffrement RLWE entièrement déterministe.
 // Le bruit u, e1, e2 est dérivé de foSeed via foCSPRNG (jamais randUint64).
+// msg est déjà mis à l'échelle (0 ou halfQ par coefficient, cf. encodeSeedPoly).
 func rlweEncryptDet(msg []uint64, pub PublicKey, foSeed [SeedSize]byte) (c0, c1 []uint64) {
 	rng := newFOCSPRNG(foSeed)
 	u := make([]uint64, N)
@@ -652,7 +605,7 @@ func rlweEncryptDet(msg []uint64, pub PublicKey, foSeed [SeedSize]byte) (c0, c1 
 	sampleCBDPolyFrom(e1, rng)
 	sampleCBDPolyFrom(e2, rng)
 	for i := range e1 {
-		e1[i] = addMod(e1[i], mulMod(Delta, msg[i]))
+		e1[i] = addMod(e1[i], msg[i])
 	}
 	nttForward(u)
 	nttForward(e1)
@@ -800,10 +753,7 @@ func newSeed() *[SeedSize]byte {
 }
 
 func encapsuleSeed(seed *[SeedSize]byte, pub PublicKey) ([]uint64, []uint64) {
-	msg := make([]uint64, N)
-	for i := 0; i < SeedSize; i++ {
-		msg[i] = uint64(seed[i])
-	}
+	msg := encodeSeedPoly(seed)
 	foSeed := foDeriveSeed(seed, &pub.SeedA)
 	return rlweEncryptDet(msg, pub, foSeed)
 }
@@ -812,18 +762,11 @@ func encapsuleSeed(seed *[SeedSize]byte, pub PublicKey) ([]uint64, []uint64) {
 // comparaison constant-time → rejet implicite si mismatch (priv.Z).
 func decapsuleSeed(c0, c1 []uint64, priv PrivateKey) *[SeedSize]byte {
 	// Étape 1 : déchiffrement RLWE candidat
-	msg := rlweDecrypt(c0, c1, priv)
-	var seed [SeedSize]byte
-	for i := range seed {
-		seed[i] = byte(msg[i])
-	}
+	seed := decodeSeedPoly(c0, c1, priv)
 
 	// Étape 2 : re-chiffrement déterministe depuis seed' candidat
 	foSeed := foDeriveSeed(&seed, &priv.SeedA)
-	msgPoly := make([]uint64, N)
-	for i := 0; i < SeedSize; i++ {
-		msgPoly[i] = uint64(seed[i])
-	}
+	msgPoly := encodeSeedPoly(&seed)
 	pub := PublicKey{SeedA: priv.SeedA, B: priv.B}
 	pub.A = sampleUniformPolyFromSeed(priv.SeedA[:])
 	nttForward(pub.A)
@@ -836,14 +779,32 @@ func decapsuleSeed(c0, c1 []uint64, priv PrivateKey) *[SeedSize]byte {
 	return &seed
 }
 
+// kemWorkingSeed lie la clé de travail (AES + MAC) au ciphertext KEM :
+// K = HMAC(m, "ShiftKEM-v6-bind" || SHA256(C0||C1)). En cas de rejet implicite
+// FO (m = priv.Z), K devient pseudo-aléatoire → MAC invalide → rejet générique.
+// Cela empêche de réutiliser une clé partagée indépendamment du ciphertext.
+func kemWorkingSeed(m *[SeedSize]byte, c0, c1 []uint64) [SeedSize]byte {
+	h := sha256.New()
+	h.Write(polyBytesLE(c0))
+	h.Write(polyBytesLE(c1))
+	hc := h.Sum(nil)
+	mac := hmac.New(sha256.New, m[:])
+	mac.Write([]byte("ShiftKEM-v6-bind"))
+	mac.Write(hc)
+	var out [SeedSize]byte
+	copy(out[:], mac.Sum(nil))
+	return out
+}
+
 // EncryptStream chiffre data et retourne un CipherData avec MAC.
 func EncryptStream(data []byte, pub PublicKey) CipherData {
 	seed := newSeed()
 	c0, c1 := encapsuleSeed(seed, pub)
+	work := kemWorkingSeed(seed, c0, c1)
 	stream := make([]byte, len(data))
 	copy(stream, data)
-	xorKeystreamAESParallel(stream, seed)
-	mac := computeMAC(seed, ModeHybrid, len(data), c0, c1, stream)
+	xorKeystreamAESParallel(stream, &work)
+	mac := computeMAC(&work, ModeHybrid, len(data), c0, c1, stream)
 	return CipherData{Mode: ModeHybrid, C0: c0, C1: c1, Stream: stream, Mac: mac, Len: len(data)}
 }
 
@@ -853,15 +814,16 @@ func DecryptStream(ct CipherData, priv PrivateKey) ([]byte, error) {
 		return nil, errors.New("mode incorrect")
 	}
 	seed := decapsuleSeed(ct.C0, ct.C1, priv)
+	work := kemWorkingSeed(seed, ct.C0, ct.C1)
 	// Vérification MAC avant déchiffrement (Encrypt-then-MAC, couverture complète)
 	if ct.Mac != nil {
-		if !verifyMAC(seed, ct.Mode, ct.Len, ct.C0, ct.C1, ct.Stream, ct.Mac) {
+		if !verifyMAC(&work, ct.Mode, ct.Len, ct.C0, ct.C1, ct.Stream, ct.Mac) {
 			return nil, errors.New("MAC invalide : ciphertext corrompu ou altéré")
 		}
 	}
 	plain := make([]byte, len(ct.Stream))
 	copy(plain, ct.Stream)
-	xorKeystreamAESParallel(plain, seed)
+	xorKeystreamAESParallel(plain, &work)
 	return plain, nil
 }
 
@@ -896,9 +858,10 @@ func DecryptFile(inPath, outPath string, priv PrivateKey) error {
 
 // ============================================================================
 // SÉRIALISATION v3.1 / v5.2
-//   Clé publique  "SHFTPUB3" + seedA[32] + B_packed[7040]                  = 7080 o
-//   Clé privée    "SHFTKEY4" + S_int8[1024] + SeedA[32] + B[7040] + Z[32] = 8136 o
-//   Ciphertext    "SHFTCT4"  + mode(1) + C0 + C1 + mac[32] + len(8) + stream
+//   Clé publique  "SHFTPUB4" + seedA[32] + B_packed[1792]                  = 1832 o
+//   Clé privée    "SHFTKEY6" + S_int8[1024] + SeedA[32] + B[1792] + Z[32] = 2888 o
+//   Ciphertext    "SHFTCT5"  + mode(1) + C0 + C1 + mac[32] + len(8) + stream
+//   (B_packed = ceil(14·1024/8) = 1792 o depuis Q=12289, 14 bits/coefficient)
 // ============================================================================
 
 func writePolyBuf(dst []byte, p []uint64) []byte {
@@ -915,18 +878,18 @@ func readPolyFrom(r io.Reader) ([]uint64, error) {
 }
 
 func SavePublicKey(path string, pub PublicKey) error {
-	buf := []byte("SHFTPUB3")
+	buf := []byte("SHFTPUB4")
 	buf = append(buf, pub.SeedA[:]...)
 	buf = append(buf, packBits55(pub.B)...)
 	return os.WriteFile(path, buf, 0644)
 }
 
-// encodePrivateKeyPayload encode la clé privée en octets SHFTKEY4 (magic incluse).
+// encodePrivateKeyPayload encode la clé privée en octets SHFTKEY6 (magic incluse).
 func encodePrivateKeyPayload(priv PrivateKey) []byte {
 	sCoeff := make([]uint64, N)
 	copy(sCoeff, priv.S)
 	nttInverse(sCoeff)
-	buf := []byte("SHFTKEY4")
+	buf := []byte("SHFTKEY6")
 	for _, v := range polyToInt8(sCoeff) {
 		buf = append(buf, byte(v))
 	}
@@ -936,7 +899,7 @@ func encodePrivateKeyPayload(priv PrivateKey) []byte {
 	return buf
 }
 
-// decodePrivateKeyPayload parse les octets SHFTKEY4 (magic incluse) en PrivateKey.
+// decodePrivateKeyPayload parse les octets SHFTKEY6 (magic incluse) en PrivateKey.
 func decodePrivateKeyPayload(data []byte) (PrivateKey, error) {
 	if len(data) < 8 {
 		return PrivateKey{}, errors.New("payload clé privée trop court")
@@ -945,13 +908,13 @@ func decodePrivateKeyPayload(data []byte) (PrivateKey, error) {
 	if magic == "SHFTKEY3" {
 		return PrivateKey{}, errors.New("format SHFTKEY3 obsolète — régénérez la paire de clés (go run main.go keygen)")
 	}
-	if magic != "SHFTKEY4" {
+	if magic != "SHFTKEY6" {
 		return PrivateKey{}, errors.New("payload clé privée invalide")
 	}
 	packed := (bitsPerCoeff*N + 7) / 8
 	need := 8 + N + SeedSize + packed + SeedSize
 	if len(data) < need {
-		return PrivateKey{}, errors.New("clé privée SHFTKEY4 tronquée")
+		return PrivateKey{}, errors.New("clé privée SHFTKEY6 tronquée")
 	}
 	raw := make([]int8, N)
 	for i := range raw {
@@ -965,7 +928,7 @@ func decodePrivateKeyPayload(data []byte) (PrivateKey, error) {
 	off += SeedSize
 	b, err := unpackBits55(data[off:], N)
 	if err != nil {
-		return PrivateKey{}, fmt.Errorf("B invalide dans SHFTKEY4 : %w", err)
+		return PrivateKey{}, fmt.Errorf("B invalide dans SHFTKEY6 : %w", err)
 	}
 	off += packed
 	var z [SeedSize]byte
@@ -982,7 +945,7 @@ func LoadPublicKey(path string) (PublicKey, error) {
 	if err != nil {
 		return PublicKey{}, err
 	}
-	if len(data) < 8 || string(data[:8]) != "SHFTPUB3" {
+	if len(data) < 8 || string(data[:8]) != "SHFTPUB4" {
 		return PublicKey{}, fmt.Errorf("%s : clé publique invalide", path)
 	}
 	if len(data) < 8+SeedSize {
@@ -1012,7 +975,7 @@ func LoadPrivateKey(path string) (PrivateKey, error) {
 }
 
 // SavePrivateKeyEncrypted chiffre la clé privée avec Argon2id + AES-256-GCM.
-// Format SHFTKEY5 : magic(8) + salt(32) + nonce(12) + AES-GCM(SHFTKEY4 + tag16)
+// Format SHFTKEY5 : magic(8) + salt(32) + nonce(12) + AES-GCM(SHFTKEY6 + tag16)
 func SavePrivateKeyEncrypted(path string, priv PrivateKey, passphrase string) error {
 	plain := encodePrivateKeyPayload(priv)
 	var salt [32]byte
@@ -1075,7 +1038,7 @@ func LoadPrivateKeyEncrypted(path string, passphrase string) (PrivateKey, error)
 	return priv, nil
 }
 
-// LoadPrivateKeyAuto détecte SHFTKEY4 (cleartext) vs SHFTKEY5 (chiffré) et charge en conséquence.
+// LoadPrivateKeyAuto détecte SHFTKEY6 (cleartext) vs SHFTKEY5 (chiffré) et charge en conséquence.
 // Si passphrase == "" et le fichier est SHFTKEY5, retourne une erreur demandant la passphrase.
 func LoadPrivateKeyAuto(path string, passphrase string) (PrivateKey, error) {
 	data, err := os.ReadFile(path)
@@ -1098,7 +1061,7 @@ func LoadPrivateKeyAuto(path string, passphrase string) (PrivateKey, error) {
 func SerializeCipher(ct CipherData) []byte {
 	packed := (bitsPerCoeff*N + 7) / 8
 	buf := make([]byte, 0, 8+1+2*packed+MacSize+8+len(ct.MLKEMCt)+4+len(ct.Salt)+len(ct.Stream))
-	buf = append(buf, "SHFTCT4"...)
+	buf = append(buf, "SHFTCT5"...)
 	buf = append(buf, byte(ct.Mode))
 	if ct.Mode == ModeSymmetric {
 		// Format compact : salt(32) + mac(32) + len(8) + stream
@@ -1124,7 +1087,7 @@ func SerializeCipher(ct CipherData) []byte {
 }
 
 func DeserializeCipher(data []byte) (CipherData, error) {
-	if len(data) < 8 || string(data[:7]) != "SHFTCT4" {
+	if len(data) < 8 || string(data[:7]) != "SHFTCT5" {
 		return CipherData{}, errors.New("pas un ciphertext ShiftEncryption v4")
 	}
 	ct := CipherData{Mode: Mode(data[7])}
@@ -1288,18 +1251,24 @@ func SymDecryptStream(ct CipherData, passphrase string) ([]byte, error) {
 }
 
 // ============================================================================
-// DUAL-KEM — ShiftRLWE + ML-KEM-1024 (master = HKDF(seedRLWE ⊕ sharedML))
+// DUAL-KEM — ShiftRLWE + ML-KEM-1024 (combineur robuste concat + bind cts)
 // ============================================================================
 
-// dualMasterSeed combine les deux shared secrets : seedA (ShiftRLWE) et secretB (ML-KEM)
-// par XOR octet-à-octet puis dérive le master seed via HKDF-like HMAC.
-// Sécurisé si l'un ou l'autre des KEM résiste à l'adversaire.
-func dualMasterSeed(seedA *[SeedSize]byte, secretB []byte) [SeedSize]byte {
-	var ikm [SeedSize]byte
-	for i := range ikm {
-		ikm[i] = seedA[i] ^ secretB[i]
-	}
-	return deriveKey(&ikm, "ShiftDual-v5.4-master")
+// dualMasterSeed combine les deux secrets partagés via le combineur KEM ROBUSTE :
+// master = HMAC("ShiftDual-v6-combiner", K_RLWE || K_MLKEM || C0 || C1 || MLKEMCt).
+// Contrairement à l'ancien XOR, on CONCATÈNE les deux secrets ET on lie les deux
+// ciphertexts dans le KDF (cf. Giacon-Heuer-Poettering / drafts hybrides PQ) :
+// sûr tant que l'un des deux KEM résiste, sans dépendre d'une dual-PRF implicite.
+func dualMasterSeed(kRLWE *[SeedSize]byte, kMLKEM []byte, c0, c1 []uint64, mlkemCt []byte) [SeedSize]byte {
+	h := hmac.New(sha256.New, []byte("ShiftDual-v6-combiner"))
+	h.Write(kRLWE[:])
+	h.Write(kMLKEM)
+	h.Write(polyBytesLE(c0))
+	h.Write(polyBytesLE(c1))
+	h.Write(mlkemCt)
+	var out [SeedSize]byte
+	copy(out[:], h.Sum(nil))
+	return out
 }
 
 // computeDualMAC : HMAC-SHA256 sur mode || len || C0 || C1 || MLKEMCt || stream.
@@ -1344,8 +1313,8 @@ func DualEncryptStream(data []byte, dpub DualPublicKey) CipherData {
 	}
 	secretB, mlkemCt := ek.Encapsulate()
 
-	// Master seed = HKDF(seedA ⊕ secretB[:32])
-	masterSeed := dualMasterSeed(seedA, secretB)
+	// Master seed = combineur robuste (concat des secrets + bind des ciphertexts)
+	masterSeed := dualMasterSeed(seedA, secretB, c0, c1, mlkemCt)
 
 	stream := make([]byte, len(data))
 	copy(stream, data)
@@ -1357,8 +1326,8 @@ func DualEncryptStream(data []byte, dpub DualPublicKey) CipherData {
 	mac := computeDualMAC(&masterSeed, len(data), c0b, c1b, mlkemCt, stream)
 
 	return CipherData{
-		Mode:    ModeHybridDual,
-		C0:      c0, C1: c1,
+		Mode: ModeHybridDual,
+		C0:   c0, C1: c1,
 		Stream:  stream,
 		Mac:     mac,
 		Len:     len(data),
@@ -1385,7 +1354,7 @@ func DualDecryptStream(ct CipherData, dpriv DualPrivateKey) ([]byte, error) {
 		return nil, fmt.Errorf("DualDecryptStream: ML-KEM décapsulation: %w", err)
 	}
 
-	masterSeed := dualMasterSeed(seedA, secretB)
+	masterSeed := dualMasterSeed(seedA, secretB, ct.C0, ct.C1, ct.MLKEMCt)
 
 	// Vérification MAC (Encrypt-then-MAC, tout authentifié)
 	c0b := polyBytesLE(ct.C0)
@@ -1401,22 +1370,22 @@ func DualDecryptStream(ct CipherData, dpriv DualPrivateKey) ([]byte, error) {
 	return plain, nil
 }
 
-// SaveDualPublicKey : "SHFTDPUB1" + SeedA[32] + B_packed[7040] + MLKEMPub[1568]
+// SaveDualPublicKey : "SHFTDPUB2" + SeedA[32] + B_packed[1792] + MLKEMPub[1568]
 func SaveDualPublicKey(path string, dpub DualPublicKey) error {
-	buf := []byte("SHFTDPUB1")
+	buf := []byte("SHFTDPUB2")
 	buf = append(buf, dpub.Shift.SeedA[:]...)
 	buf = append(buf, packBits55(dpub.Shift.B)...)
 	buf = append(buf, dpub.MLKEMPub...)
 	return os.WriteFile(path, buf, 0644)
 }
 
-// LoadDualPublicKey relit un fichier SHFTDPUB1.
+// LoadDualPublicKey relit un fichier SHFTDPUB2.
 func LoadDualPublicKey(path string) (DualPublicKey, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return DualPublicKey{}, err
 	}
-	const magic = "SHFTDPUB1"
+	const magic = "SHFTDPUB2"
 	if len(data) < 9 || string(data[:9]) != magic {
 		return DualPublicKey{}, fmt.Errorf("%s : clé duale publique invalide", path)
 	}
@@ -1430,7 +1399,7 @@ func LoadDualPublicKey(path string) (DualPublicKey, error) {
 	off := 9 + SeedSize
 	b, err := unpackBits55(data[off:], N)
 	if err != nil {
-		return DualPublicKey{}, fmt.Errorf("B invalide dans SHFTDPUB1 : %w", err)
+		return DualPublicKey{}, fmt.Errorf("B invalide dans SHFTDPUB2 : %w", err)
 	}
 	off += packed
 	a := sampleUniformPolyFromSeed(seedA[:])
@@ -1441,12 +1410,12 @@ func LoadDualPublicKey(path string) (DualPublicKey, error) {
 	return DualPublicKey{Shift: shiftPub, MLKEMPub: mlkemPub}, nil
 }
 
-// SaveDualPrivateKey : "SHFTDKEY1" + S_int8[1024] + SeedA[32] + B[7040] + Z[32] + MLKEMSeed[64]
+// SaveDualPrivateKey : "SHFTDKEY2" + S_int8[1024] + SeedA[32] + B[1792] + Z[32] + MLKEMSeed[64]
 func SaveDualPrivateKey(path string, dpriv DualPrivateKey) error {
 	sCoeff := make([]uint64, N)
 	copy(sCoeff, dpriv.Shift.S)
 	nttInverse(sCoeff)
-	buf := []byte("SHFTDKEY1")
+	buf := []byte("SHFTDKEY2")
 	for _, v := range polyToInt8(sCoeff) {
 		buf = append(buf, byte(v))
 	}
@@ -1457,20 +1426,20 @@ func SaveDualPrivateKey(path string, dpriv DualPrivateKey) error {
 	return os.WriteFile(path, buf, 0600)
 }
 
-// LoadDualPrivateKey relit un fichier SHFTDKEY1.
+// LoadDualPrivateKey relit un fichier SHFTDKEY2.
 func LoadDualPrivateKey(path string) (DualPrivateKey, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return DualPrivateKey{}, err
 	}
-	const magic = "SHFTDKEY1"
+	const magic = "SHFTDKEY2"
 	if len(data) < 9 || string(data[:9]) != magic {
 		return DualPrivateKey{}, fmt.Errorf("%s : clé duale privée invalide", path)
 	}
 	packed := (bitsPerCoeff*N + 7) / 8
 	need := 9 + N + SeedSize + packed + SeedSize + 64
 	if len(data) < need {
-		return DualPrivateKey{}, errors.New("clé duale privée SHFTDKEY1 tronquée")
+		return DualPrivateKey{}, errors.New("clé duale privée SHFTDKEY2 tronquée")
 	}
 	raw := make([]int8, N)
 	for i := range raw {
@@ -1484,7 +1453,7 @@ func LoadDualPrivateKey(path string) (DualPrivateKey, error) {
 	off += SeedSize
 	b, err := unpackBits55(data[off:], N)
 	if err != nil {
-		return DualPrivateKey{}, fmt.Errorf("B invalide dans SHFTDKEY1 : %w", err)
+		return DualPrivateKey{}, fmt.Errorf("B invalide dans SHFTDKEY2 : %w", err)
 	}
 	off += packed
 	var z [SeedSize]byte
@@ -1818,7 +1787,7 @@ func cmdBench(args []string) {
 		fatal("%v", err)
 	}
 
-	fmt.Printf("Benchmark ShiftEncryption v5.0 — %d MiB × %d iter — %d cœurs\n\n", *sizeMB, *iters, runtime.NumCPU())
+	fmt.Printf("Benchmark ShiftEncryption v6.0 — %d MiB × %d iter — %d cœurs\n\n", *sizeMB, *iters, runtime.NumCPU())
 
 	pub, priv := GenerateKeyPair()
 
@@ -1886,24 +1855,24 @@ func cmdBench(args []string) {
 // ============================================================================
 
 func usage() {
-	fmt.Printf(`ShiftEncryption v5.5 — ShiftRLWE N=%d + AES-256-CTR + HMAC-SHA256
+	fmt.Printf(`ShiftEncryption v6.0 — ShiftRLWE N=%d + AES-256-CTR + HMAC-SHA256
 
 Modes :
-  asymétrique  clé publique/privée RLWE (SHFTKEY4/SHFTKEY5)
+  asymétrique  clé publique/privée RLWE (SHFTKEY6/SHFTKEY5)
   dual         ShiftRLWE + ML-KEM-1024 en parallèle
   symétrique   passphrase unique — partagez le mot de passe, pas une keypair
 
 Commandes :
-  keygen    [-key prefix] [-protect [-pass "..."]]    Génère une keypair (SHFTKEY4)
+  keygen    [-key prefix] [-protect [-pass "..."]]    Génère une keypair (SHFTKEY6)
                                                       -protect → SHFTKEY5 (chiffré Argon2id)
   encrypt   -text "..." | -file path                  Chiffre
             [-pub k.pub] [-out path] [-fmt raw|hex|base64]
             [-pass "..."]                             → mode symétrique (pas de keypair)
   decrypt   -in path [-out path]
-            [-key k.key] [-passkey "..."]             mode asymétrique (SHFTKEY4/5)
+            [-key k.key] [-passkey "..."]             mode asymétrique (SHFTKEY6/5)
             [-pass "..."]                             mode symétrique (auto-détecté)
 
-  dkeygen   [-key prefix]                             Keypair duale (SHFTDKEY1)
+  dkeygen   [-key prefix]                             Keypair duale (SHFTDKEY2)
   dencrypt  -text "..." | -file path [-pub k.dpub]   Chiffre (dual)
   ddecrypt  -in path [-key k.dkey]                   Déchiffre (dual)
 
